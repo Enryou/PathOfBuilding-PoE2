@@ -1,0 +1,40 @@
+/* Skills tab */
+#tab-skills { gap: 0; }
+.sk-warnings { border: 1px solid var(--bad); border-radius: 6px; padding: 6px 8px; margin-bottom: 8px; color: var(--bad); }
+.sk-group.sk-is-main { border-color: var(--accent); }
+.sk-group.sk-off .sk-gems, .sk-group.sk-off .sk-info { opacity: .5; }
+.sk-head { margin-bottom: 4px; }
+.sk-label { flex: 1; min-width: 160px; font-weight: 600; }
+.sk-check { display: inline-flex; align-items: center; gap: 3px; white-space: nowrap; }
+.sk-main { color: var(--accent); border: 1px solid var(--accent); border-radius: 10px; padding: 1px 8px; font-size: 12px; }
+.sk-info { font-size: 12px; margin-bottom: 4px; }
+.sk-badge { background: var(--panel2); border: 1px solid var(--border); border-radius: 10px; padding: 0 7px; color: var(--muted); }
+#tab-skills button:disabled, #tab-skills select:disabled, #tab-skills input:disabled { opacity: .45; cursor: default; }
+#tab-skills button:disabled:hover { border-color: var(--border); }
+
+.sk-gems td { vertical-align: middle; }
+.sk-gems td:first-child { width: 14px; }
+.sk-dot { display: inline-block; width: 10px; height: 10px; border-radius: 50%; }
+.sk-name { width: 100%; }
+.sk-support .sk-name > span:first-child { font-style: italic; }
+.sk-gem-off .sk-name > span:first-child { text-decoration: line-through; opacity: .6; }
+.sk-tag { margin-left: 6px; font-size: 11px; color: var(--muted); }
+.sk-corrupt { color: var(--bad); }
+.sk-err { font-size: 12px; }
+.sk-num { width: 48px; text-align: right; }
+.sk-x { padding: 0 7px; }
+
+.sk-add { margin-top: 6px; }
+.sk-ac { position: relative; max-width: 360px; }
+.sk-ac-input { width: 100%; }
+.sk-ac-list { position: absolute; left: 0; right: 0; top: 100%; z-index: 10; margin: 2px 0 0; padding: 0; list-style: none;
+  background: var(--panel2); border: 1px solid var(--accent); border-radius: 4px; max-height: 280px; overflow-y: auto; min-width: 320px; }
+.sk-ac-list li { display: flex; flex-direction: column; padding: 3px 8px; cursor: pointer; }
+.sk-ac-list li.sel, .sk-ac-list li:hover { background: var(--border); }
+.sk-ac-support .sk-ac-name { color: #9cb3e0; font-style: italic; }
+.sk-ac-meta { font-size: 11px; color: var(--muted); }
+
+.sk-new h4 { color: var(--accent); }
+.sk-new details { margin-top: 8px; }
+.sk-new summary { cursor: pointer; color: var(--muted); margin-bottom: 4px; }
+.sk-new details button { margin-top: 4px; }

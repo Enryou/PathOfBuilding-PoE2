@@ -1,0 +1,471 @@
+-- Skills subsystem: socket groups and gems.
+-- Groups and gems are addressed by 1-based index (or label / gem name) and re-read from
+-- build.skillsTab.socketGroupList on every call: undo and skill-set switches replace that table
+-- (SkillsTab.lua:1786-1787) and CalcSetup adds/removes generated groups during recalc.
+local ctx = ...
+
+local DIGIT_HEX = { ["0"] = "#000000", ["1"] = "#ff4040", ["2"] = "#40ff40", ["3"] = "#6060ff", ["4"] = "#ffff40",
+	["5"] = "#ff40ff", ["6"] = "#40ffff", ["7"] = "#ffffff", ["8"] = "#b3b3b3", ["9"] = "#666666" } -- same as app.js colorText
+
+local WEAPON_SETS = { both = "Both", ["set 1"] = "Set 1", ["set 2"] = "Set 2", ["1"] = "Set 1", ["2"] = "Set 2" }
+
+-- PasteSocketGroup's gem line pattern (SkillsTab.lua:701).
+local GEM_LINE = "^([ %a':]+) (%d+)/(%d+)%s*(%u*)%s+([%d%.]+)%s*(C?)([+%-]?%d*)%s*$"
+local PASTE_FORMAT = "Expected optional header lines 'Label: <text>' and 'Weapon Set: Both|Set 1|Set 2', then one gem per line:\n"
+	.. "  [skillId:<SkillId> ]<Gem Name> <level>/<quality> [DISABLED] <count> [C|C+1|C-1]\n"
+	.. "e.g. 'Fireball 20/0  1' or 'Fire Mastery 1/0 DISABLED 1'. The count is required; names may only contain letters, spaces, ' and :."
+
+local function colorHex(code)
+	if type(code) ~= "string" then return DIGIT_HEX["8"] end
+	local hex = code:match("^%^x(%x%x%x%x%x%x)")
+	if hex then return "#" .. hex:upper() end
+	return DIGIT_HEX[code:match("^%^(%d)") or "8"]
+end
+
+local function grantedEffectOf(gem)
+	return gem.gemData and gem.gemData.grantedEffect or gem.grantedEffect
+end
+
+local function gemName(gem)
+	local ge = grantedEffectOf(gem)
+	if gem.nameSpec and gem.nameSpec ~= "" then return gem.nameSpec end
+	return ge and ge.name or "<empty>"
+end
+
+local function isLockedGem(g, j)
+	return (j == 1 and (g.source or g.sourceItem or g.sourceNode)) and true or false
+end
+
+-- Same rule as PoB's displayLabel (CalcSetup.lua:2413-2431), computed here because displayLabel is only
+-- written by a MAIN recalc and is missing or stale right after a change.
+local function groupName(g)
+	if g.label and g.label:match("%S") then return g.label end
+	local names = {}
+	for _, gem in ipairs(g.gemList) do
+		local ge = grantedEffectOf(gem)
+		if ge and not ge.support and gem.enabled then names[#names + 1] = gemName(gem) end
+	end
+	return #names > 0 and table.concat(names, ", ") or "<No active skills>"
+end
+
+local function listGroups()
+	local parts = {}
+	for i, g in ipairs(build.skillsTab.socketGroupList) do parts[#parts + 1] = i .. ": " .. groupName(g) end
+	return #parts > 0 and table.concat(parts, "; ") or "(none)"
+end
+
+local function findGroup(ref)
+	local list = build.skillsTab.socketGroupList
+	if ref == nil then error("missing 'group' (index or label). Groups: " .. listGroups(), 0) end
+	local n = tonumber(ref)
+	if n then
+		if list[n] then return list[n], n end
+		error("no skill group " .. tostring(ref) .. ". Groups: " .. listGroups(), 0)
+	end
+	if type(ref) ~= "string" then error("'group' must be an index or a label", 0) end
+	local lower, hits = ref:lower(), {}
+	for i, g in ipairs(list) do
+		if (g.label or ""):lower() == lower or groupName(g):lower() == lower then hits[#hits + 1] = i end
+	end
+	if #hits == 1 then return list[hits[1]], hits[1] end
+	if #hits > 1 then error("several groups match '" .. ref .. "' (" .. table.concat(hits, ", ") .. "); use the index. Groups: " .. listGroups(), 0) end
+	error("no skill group named '" .. ref .. "'. Groups: " .. listGroups(), 0)
+end
+
+local function findGem(g, ref)
+	if ref == nil then error("missing 'gem' (index or name)", 0) end
+	local function choices()
+		local parts = {}
+		for j, gem in ipairs(g.gemList) do parts[#parts + 1] = j .. ": " .. gemName(gem) end
+		return #parts > 0 and table.concat(parts, "; ") or "(none)"
+	end
+	local n = tonumber(ref)
+	if n then
+		if g.gemList[n] then return g.gemList[n], n end
+		error("no gem " .. tostring(ref) .. " in " .. groupName(g) .. ". Gems: " .. choices(), 0)
+	end
+	if type(ref) ~= "string" then error("'gem' must be an index or a name", 0) end
+	local lower, hits = ref:lower(), {}
+	for j, gem in ipairs(g.gemList) do
+		if gemName(gem):lower() == lower then hits[#hits + 1] = j end
+	end
+	if #hits == 1 then return g.gemList[hits[1]], hits[1] end
+	if #hits > 1 then error("several gems in " .. groupName(g) .. " are named '" .. ref .. "'; use the index. Gems: " .. choices(), 0) end
+	error("no gem '" .. ref .. "' in " .. groupName(g) .. ". Gems: " .. choices(), 0)
+end
+
+local function usableGem(gem)
+	local ge = gem.grantedEffect
+	return not ge.fromItem and not ge.fromTree and not ge.legacy and not ge.hideFromSideBar
+end
+
+-- Ranked gem search: 0 exact, 1 prefix, 2 word prefix, 3 contains, 4 tag.
+local function searchGems(q, support, limit)
+	local lower = (q or ""):lower():gsub("^%s+", ""):gsub("%s+$", "")
+	local hits = {}
+	for id, gem in pairs(build.data.gems) do
+		local ge = gem.grantedEffect
+		if usableGem(gem) and (support == nil or (ge.support == true) == support) then
+			local name = gem.name:lower()
+			local rank
+			if lower == "" or name == lower then rank = 0
+			elseif name:sub(1, #lower) == lower then rank = 1
+			elseif (" " .. name):find(" " .. lower, 1, true) then rank = 2
+			elseif name:find(lower, 1, true) then rank = 3
+			elseif gem.tags[lower] or (", " .. (gem.tagString or ""):lower() .. ","):find(", " .. lower .. ",", 1, true) then rank = 4
+			end
+			if rank then hits[#hits + 1] = { rank = rank, id = id, gem = gem } end
+		end
+	end
+	table.sort(hits, function(a, b)
+		if a.rank ~= b.rank then return a.rank < b.rank end
+		if a.gem.name ~= b.gem.name then return a.gem.name < b.gem.name end
+		return a.id < b.id
+	end)
+	local out = {}
+	for i = 1, math.min(#hits, limit) do
+		local gem, id = hits[i].gem, hits[i].id
+		local ge = gem.grantedEffect
+		local lvl = ge.levels[gem.naturalMaxLevel] or {}
+		out[i] = {
+			id = id, name = gem.name, support = ge.support == true, lineage = ge.isLineage == true,
+			meta = gem.tags.meta == true, persistent = gem.tags.persistent == true,
+			gemType = gem.gemType, tagString = gem.tagString,
+			reqStr = gem.reqStr, reqDex = gem.reqDex, reqInt = gem.reqInt,
+			naturalMaxLevel = gem.naturalMaxLevel, spirit = lvl.spiritReservationFlat,
+		}
+	end
+	return out
+end
+
+-- Resolve a gem name or id to a data.gems key.
+local function resolveGemId(ref)
+	if type(ref) ~= "string" or not ref:match("%S") then error("gem name or id required", 0) end
+	local data = build.data
+	if data.gems[ref] then return ref end
+	if data.skills[ref] and data.gemForSkill[data.skills[ref]] then return data.gemForSkill[data.skills[ref]] end -- grantedEffect id, e.g. FireballPlayer
+	-- Prefer gems a player can socket; fall back to item/tree-granted ones (e.g. Lightning Bolt, Mace Strike),
+	-- several of which share a name (gemForBaseName would pick one of them arbitrarily).
+	local lower, hits, granted = ref:lower(), {}, {}
+	for id, gem in pairs(data.gems) do
+		if gem.name:lower() == lower then
+			local ge = gem.grantedEffect
+			table.insert((ge.fromItem or ge.fromTree) and granted or hits, id)
+		end
+	end
+	if #hits == 0 then hits = granted end
+	if #hits == 1 then return hits[1] end
+	if #hits > 1 then
+		table.sort(hits)
+		local parts = {}
+		for _, id in ipairs(hits) do parts[#parts + 1] = data.gems[id].name .. " (" .. id .. ", skill " .. tostring(data.gems[id].grantedEffectId) .. ")" end
+		error("ambiguous gem name '" .. ref .. "': " .. table.concat(parts, "; ") .. ". Pass the id instead.", 0)
+	end
+	local id = data.gemForBaseName[lower] -- also accepts "<Name> Support"
+	if id then return id end
+	local suggestions = {}
+	for _, s in ipairs(searchGems(ref, nil, 5)) do suggestions[#suggestions + 1] = s.name end
+	error("unknown gem '" .. ref .. "'" .. (#suggestions > 0 and (". Did you mean: " .. table.concat(suggestions, ", ") .. "?") or ""), 0)
+end
+
+local function checkInt(v, name, min, max)
+	if v == nil then return nil end
+	local n = tonumber(v)
+	if not n or n ~= math.floor(n) or n < min or (max and n > max) then
+		error("'" .. name .. "' must be an integer " .. (max and ("from " .. min .. " to " .. max) or (">= " .. min)), 0)
+	end
+	return n
+end
+
+local function checkBool(v, name)
+	if v == nil then return nil end
+	if type(v) ~= "boolean" then error("'" .. name .. "' must be true or false", 0) end
+	return v
+end
+
+-- Every mutation ends here (map_2 commit helper). UpdateGlobalGemCountAssignments feeds the lineage and
+-- gem-group-count warnings; headless it otherwise only runs from SetDisplayGroup/UpdateGemSlots (SkillsTab.lua:1204-1230).
+local function commit(g)
+	local t = build.skillsTab
+	if g then
+		t:ProcessSocketGroup(g)
+		g.displayLabel = groupName(g) -- lineage warning "Locations" read it (SkillsTab.lua:1829,1839)
+	end
+	t:UpdateGlobalGemCountAssignments()
+	t:AddUndoState()
+	build.buildFlag = true
+end
+
+-- Append a gem the way the gem-name callback does (SkillsTab.lua:815-875). Returns its index.
+local function insertGem(g, gemId, level, quality)
+	local t = build.skillsTab
+	local inst = { nameSpec = "", level = 1, quality = quality or t.defaultGemQuality or 0, enabled = true,
+		enableGlobal1 = true, enableGlobal2 = true, count = 1, new = true, corrupted = false, corruptLevel = 0, gemId = gemId }
+	table.insert(g.gemList, inst)
+	t:ProcessSocketGroup(g)
+	if not inst.gemData then error(inst.errMsg or ("cannot add gem " .. gemId), 0) end -- e.g. hideFromSideBar gems
+	-- ProcessSocketGroup only clears `new` when it didn't take the level-change branch (SkillsTab.lua:1362-1369);
+	-- a surviving `new` would reset our level on the commit pass.
+	inst.new = nil
+	inst.level = level or t:ProcessGemLevel(inst.gemData)
+	inst.naturalMaxLevel = inst.gemData.naturalMaxLevel
+	if not level and t.defaultCorruptionLevel == 1 then -- "corrupted maximum" default gem level option
+		inst.corrupted, inst.corruptLevel = true, 1
+	end
+	return #g.gemList
+end
+
+-- Accepts "Fireball", "<id>", or { name|id, level?, quality? }.
+local function parseGemSpec(spec)
+	if type(spec) == "table" then
+		return resolveGemId(spec.id or spec.name), checkInt(spec.level, "level", 1, 40), checkInt(spec.quality, "quality", 0, 100)
+	end
+	return resolveGemId(spec)
+end
+
+local function pasteGroup(text)
+	local t = build.skillsTab
+	text = sanitiseText(text)
+	local lines, gemLines = {}, 0
+	for line in text:gmatch("[^\r\n]+") do
+		if line:match("^%s*Slot:") then
+			-- Dropped: a slot on a non-generated group makes it a legacy support group that CalcSetup
+			-- may merge into a generated group and delete (CalcSetup.lua:1873-1918).
+		elseif line:match("^%s*Label: ") or line:match("^%s*Weapon Set: ") then
+			lines[#lines + 1] = line
+		elseif line:match("%S") then
+			local body = line:gsub("^skillId:%w+ ", "")
+			local name = body:match(GEM_LINE)
+			if not name then error("could not parse line '" .. line .. "'.\n" .. PASTE_FORMAT, 0) end
+			local skillId = line:match("^skillId:(%w+) ")
+			if skillId and not (build.data.skills[skillId] and build.data.skills[skillId].baseTypeName == name) then
+				error("skillId '" .. skillId .. "' does not belong to '" .. name .. "' (PoB would silently ignore it)", 0)
+			end
+			lines[#lines + 1] = line
+			gemLines = gemLines + 1
+		end
+	end
+	if gemLines == 0 then error("no gem lines found.\n" .. PASTE_FORMAT, 0) end
+	local before = #t.socketGroupList
+	t:PasteSocketGroup(table.concat(lines, "\n")) -- Paste() is a nil stub headless, so the argument is used (SkillsTab.lua:675)
+	if #t.socketGroupList ~= before + 1 then error("PoB did not add a group.\n" .. PASTE_FORMAT, 0) end
+	local g = t.socketGroupList[#t.socketGroupList]
+	for _, gem in ipairs(g.gemList) do
+		if gem.errMsg then error(gem.errMsg .. " (use the 'skillId:<SkillId> ' prefix or a more exact name)", 0) end
+	end
+	return g, #t.socketGroupList
+end
+
+ctx.register("addGroup", function(args)
+	local t = build.skillsTab
+	local g, gi
+	if args.text ~= nil then
+		if type(args.text) ~= "string" then error("'text' must be a string", 0) end
+		g, gi = pasteGroup(args.text)
+		if args.label ~= nil then g.label = tostring(args.label) end
+	else
+		if type(args.gems) ~= "table" or #args.gems == 0 then
+			error("addGroup needs 'gems' (list of names/ids or {name|id, level?, quality?}) or 'text' (PoB skill group copy format)", 0)
+		end
+		local specs = {}
+		for i, spec in ipairs(args.gems) do specs[i] = { parseGemSpec(spec) } end -- resolve everything before mutating
+		g = { label = args.label and tostring(args.label) or "", enabled = true, gemList = {} }
+		table.insert(t.socketGroupList, g)
+		gi = #t.socketGroupList
+		for _, s in ipairs(specs) do insertGem(g, s[1], s[2], s[3]) end
+	end
+	commit(g)
+	local names = {}
+	for _, gem in ipairs(g.gemList) do names[#names + 1] = gemName(gem) end
+	return { group = gi, gems = names }, "Added skill group " .. groupName(g) .. " (" .. table.concat(names, ", ") .. ")"
+end, { mutates = true })
+
+-- Headless replica of SkillListControl:OnSelDelete without the confirm popup (SkillListControl.lua:139-173).
+ctx.register("removeGroup", function(args)
+	local t = build.skillsTab
+	local g, gi = findGroup(args.group)
+	if g.source then error(groupName(g) .. " is granted by " .. tostring(g.source) .. " and cannot be removed", 0) end
+	local name = groupName(g)
+	table.remove(t.socketGroupList, gi)
+	if t.displayGroup == g then t:SetDisplayGroup() end
+	if build.mainSocketGroup > gi then build.mainSocketGroup = build.mainSocketGroup - 1 end
+	local sn = build.calcsTab.input.skill_number
+	if sn and sn > gi then build.calcsTab.input.skill_number = sn - 1 end
+	commit(nil)
+	return { removed = name }, "Removed skill group " .. name
+end, { mutates = true })
+
+ctx.register("setGroup", function(args)
+	local t = build.skillsTab
+	local g, gi = findGroup(args.group)
+	local name = groupName(g)
+	local changes = {}
+	local label = args.label
+	if label ~= nil then
+		label = tostring(label):gsub("%c", "")
+		if label ~= (g.label or "") then
+			changes[#changes + 1] = label:match("%S") and ("label → " .. label) or "label cleared"
+			g.label = label
+		end
+	end
+	local enabled = checkBool(args.enabled, "enabled")
+	if enabled ~= nil and enabled ~= (g.enabled ~= false) then
+		g.enabled = enabled
+		changes[#changes + 1] = enabled and "enabled" or "disabled"
+	end
+	local full = checkBool(args.includeInFullDPS, "includeInFullDPS")
+	if full ~= nil and full ~= (g.includeInFullDPS == true) then
+		g.includeInFullDPS = full
+		changes[#changes + 1] = full and "included in Full DPS" or "excluded from Full DPS"
+	end
+	if args.weaponSet ~= nil then
+		local want = WEAPON_SETS[tostring(args.weaponSet):lower()]
+		if not want then error("'weaponSet' must be one of: Both, Set 1, Set 2", 0) end
+		local cur = t:GetSocketGroupWeaponSetLabel(g)
+		if want ~= cur then
+			if t:IsSocketGroupWeaponSetLocked(g) then error(name .. " can only be used in the weapon set that grants it (" .. cur .. ")", 0) end
+			if g.forcedBoth then error(name .. " reserves Spirit in all weapon sets and must stay on Both", 0) end
+			g.set1 = want ~= "Set 2"
+			g.set2 = want ~= "Set 1"
+			changes[#changes + 1] = "weapon set " .. cur .. " → " .. want
+		end
+	end
+	if #changes == 0 then return nil, false end
+	commit(g)
+	return { group = gi }, name .. ": " .. table.concat(changes, ", ")
+end, { mutates = true })
+
+ctx.register("addGem", function(args)
+	local g, gi = findGroup(args.group)
+	local id = resolveGemId(args.id or args.name or args.gem)
+	local j = insertGem(g, id, checkInt(args.level, "level", 1, 40), checkInt(args.quality, "quality", 0, 100))
+	commit(g)
+	local gem = g.gemList[j]
+	return { group = gi, gem = j, name = gemName(gem), level = gem.level, quality = gem.quality },
+		"Added " .. gemName(gem) .. " to " .. groupName(g)
+end, { mutates = true })
+
+ctx.register("removeGem", function(args)
+	local g, gi = findGroup(args.group)
+	local gem, j = findGem(g, args.gem)
+	if isLockedGem(g, j) then error(gemName(gem) .. " is granted by " .. tostring(g.source or "an item or passive") .. " and cannot be removed", 0) end
+	local name, groupLabel = gemName(gem), groupName(g)
+	table.remove(g.gemList, j)
+	commit(g)
+	return { group = gi, removed = name }, "Removed " .. name .. " from " .. groupLabel
+end, { mutates = true })
+
+local CORRUPT_LABEL = { [-1] = "-1 to Gem Level", [0] = "Corrupted", [1] = "+1 to Gem Level" }
+local function corruptText(gem)
+	if not gem.corrupted then return "Not Corrupted" end
+	return CORRUPT_LABEL[gem.corruptLevel or 0] or tostring(gem.corruptLevel)
+end
+
+ctx.register("setGem", function(args)
+	local g, gi = findGroup(args.group)
+	local gem, j = findGem(g, args.gem)
+	if isLockedGem(g, j) then error(gemName(gem) .. " is granted by " .. tostring(g.source or "an item or passive") .. " and cannot be edited", 0) end
+	local level = checkInt(args.level, "level", 1, 40)
+	local quality = checkInt(args.quality, "quality", 0, 100)
+	local enabled = checkBool(args.enabled, "enabled")
+	local corrupted = checkBool(args.corrupted, "corrupted")
+	local corruptLevel = checkInt(args.corruptLevel, "corruptLevel", -1, 1)
+	local count
+	if args.count ~= nil then
+		count = tonumber(args.count)
+		if not count or count <= 0 then error("'count' must be a positive number", 0) end
+	end
+	local before = { level = gem.level, quality = gem.quality, enabled = gem.enabled, count = gem.count or 1, corrupt = corruptText(gem) }
+	if level then gem.level = level end
+	if quality then gem.quality = quality end
+	if count then gem.count = count end
+	if enabled ~= nil and enabled ~= gem.enabled then
+		gem.enabled = enabled
+		-- The UI callback (SkillsTab.lua:1037) does this unguarded and errors on gemData = nil.
+		if not (gem.gemData and gem.gemData.vaalGem) then gem.enableGlobal1, gem.enableGlobal2 = true, true end
+	end
+	if corruptLevel then
+		gem.corruptLevel = corruptLevel
+		if corruptLevel ~= 0 then gem.corrupted = true end
+	end
+	if corrupted ~= nil then
+		gem.corrupted = corrupted
+		if not corrupted then gem.corruptLevel = 0 end
+	end
+	build.skillsTab:ProcessSocketGroup(g) -- clamps the level (calcLib.validateGemLevel) before we compare
+	if level and gem.level ~= level then
+		local ge = grantedEffectOf(gem)
+		error(gemName(gem) .. " has no level " .. level .. " (max " .. (ge and #ge.levels or "?") .. ")", 0)
+	end
+	local name, changes = gemName(gem), {}
+	if gem.level ~= before.level then changes[#changes + 1] = "level " .. before.level .. " → " .. gem.level end
+	if gem.quality ~= before.quality then changes[#changes + 1] = "quality " .. before.quality .. " → " .. gem.quality end
+	if (gem.count or 1) ~= before.count then changes[#changes + 1] = "count " .. before.count .. " → " .. gem.count end
+	if gem.enabled ~= before.enabled then changes[#changes + 1] = gem.enabled and "enabled" or "disabled" end
+	if corruptText(gem) ~= before.corrupt then changes[#changes + 1] = before.corrupt .. " → " .. corruptText(gem) end
+	if #changes == 0 then return nil, false end
+	commit(g)
+	return { group = gi, gem = j, level = gem.level, quality = gem.quality },
+		name .. " " .. table.concat(changes, ", ")
+end, { mutates = true })
+
+ctx.register("searchGems", function(args)
+	local limit = math.max(1, math.min(tonumber(args.limit) or 30, 500))
+	local support = args.support
+	if support ~= nil and type(support) ~= "boolean" then error("'support' must be true or false", 0) end
+	return searchGems(args.q and tostring(args.q) or "", support, limit)
+end)
+
+---------------------------------------------------------------- state
+
+-- Same strings as buildMode:InsertItemWarnings (Build.lua:2524-2537), deduped (socketLimitWarning repeats labels).
+local function skillWarnings()
+	local out, seen = {}, {}
+	local function add(s) if not seen[s] then seen[s] = true out[#out + 1] = s end end
+	local env = build.calcsTab and build.calcsTab.mainEnv
+	local w = env and env.itemWarnings
+	if not w then return out end
+	for _, label in ipairs(w.socketLimitWarning or {}) do
+		add("You have too many gems in your " .. label .. " socket group")
+	end
+	for _, x in ipairs(w.lineageSupportGemLimitWarning or {}) do
+		add("You have too many " .. x[1] .. " lineage support gems allocated. Max allowed is " .. x[2] .. "."
+			.. (x[3] and (" Locations: " .. table.concat(x[3], ", ")) or ""))
+	end
+	for _, x in ipairs(w.gemGroupCountWarning or {}) do
+		add("You have too many gem groups allocated. Max allowed is " .. x[1] .. ". You have " .. x[2] .. " non-item/non-granted gem groups allocated.")
+	end
+	return out
+end
+
+ctx.provideState("skills", function()
+	local t = build.skillsTab
+	local calcs = build.calcsTab.calcs
+	local groups = {}
+	for gi, g in ipairs(t.socketGroupList) do
+		local gems = {}
+		for j, gem in ipairs(g.gemList) do
+			local ge = grantedEffectOf(gem)
+			local lvl = ge and ge.levels[gem.level]
+			gems[j] = {
+				index = j, name = gemName(gem), gemId = gem.gemData and gem.gemData.id, -- gem.gemId is nil for skillId/generated gems
+				level = gem.level, quality = gem.quality or 0, enabled = gem.enabled ~= false, count = gem.count or 1,
+				corrupted = gem.corrupted == true, corruptLevel = gem.corruptLevel or 0,
+				support = (ge and ge.support) == true, color = colorHex(gem.color),
+				errMsg = gem.errMsg, locked = isLockedGem(g, j), reqLevel = gem.reqLevel,
+				spirit = lvl and lvl.spiritReservationFlat or nil,
+			}
+		end
+		local active = {}
+		for k, as in ipairs(g.displaySkillList or {}) do active[k] = calcs.getActiveSkillDisplayName(as) end
+		groups[gi] = {
+			index = gi, label = g.label or "", displayLabel = groupName(g),
+			enabled = g.enabled ~= false, includeInFullDPS = g.includeInFullDPS == true,
+			weaponSet = t:GetSocketGroupWeaponSetLabel(g),
+			weaponSetLocked = (t:IsSocketGroupWeaponSetLocked(g) or g.forcedBoth) and true or false,
+			generated = g.source ~= nil, source = g.source, isMain = gi == build.mainSocketGroup,
+			activeSkills = active, gems = gems,
+		}
+	end
+	return { mainSocketGroup = build.mainSocketGroup, groups = groups, warnings = skillWarnings() }
+end)

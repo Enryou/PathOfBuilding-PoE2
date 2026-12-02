@@ -1,0 +1,9 @@
+/* tree panel styles */
+#treeToolbar .tree-seg { display: inline-flex; align-items: center; gap: 2px; }
+#treeToolbar .tree-seg > .muted { margin-right: 3px; font-size: 12px; }
+#treeToolbar .tree-seg button { padding: 2px 7px; font-size: 12px; }
+#treeSearch { width: 200px; }
+#treeTip { min-width: 200px; }
+#treeTip .tree-meta { font-size: 11px; margin-bottom: 4px; }
+#treeTip .tree-rows { margin: 2px 0 0; padding: 0; list-style: none; }
+#treeTip .tree-hint { margin-top: 5px; font-size: 11px; }

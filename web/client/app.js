@@ -1,0 +1,337 @@
+// Core: token, API, live events, shared state, top bar, sidebar, change log.
+// All untrusted text (item names, mods, build names) is inserted with textContent, never innerHTML.
+import { initTree, renderTree } from './tree.js';
+import { renderSkills } from './skills.js';
+import { renderItems } from './items.js';
+import { renderConfig } from './config.js';
+
+// ---------------------------------------------------------------- token
+function readToken() {
+  const m = location.hash.match(/(?:^#|&)t=([0-9a-f]+)/);
+  if (m) {
+    try { sessionStorage.setItem('pobToken', m[1]); } catch { /* storage blocked */ }
+    history.replaceState(null, '', location.pathname); // drop the token from the address bar
+    return m[1];
+  }
+  try { return sessionStorage.getItem('pobToken'); } catch { return null; }
+}
+const TOKEN = readToken();
+
+// ---------------------------------------------------------------- dom helper
+export function h(tag, attrs, ...children) {
+  const el = document.createElement(tag);
+  if (attrs) {
+    for (const [k, v] of Object.entries(attrs)) {
+      if (v === undefined || v === null || v === false) continue;
+      if (k === 'class') el.className = v;
+      else if (k === 'text') el.textContent = v;
+      else if (k.startsWith('on') && typeof v === 'function') el.addEventListener(k.slice(2), v);
+      else if (k === 'style' && typeof v === 'object') Object.assign(el.style, v);
+      else if (k in el && typeof v !== 'string') el[k] = v;
+      else el.setAttribute(k, v === true ? '' : String(v));
+    }
+  }
+  for (const c of children.flat()) {
+    if (c === null || c === undefined || c === false) continue;
+    el.append(c instanceof Node ? c : document.createTextNode(String(c)));
+  }
+  return el;
+}
+
+// PoB colour escapes: ^0-^9 and ^xRRGGBB. Returns a DocumentFragment of coloured spans.
+const CODE_COLORS = ['#000000', '#ff4040', '#40ff40', '#6060ff', '#ffff40', '#ff40ff', '#40ffff', '#ffffff', '#b3b3b3', '#666666'];
+export function colorText(str) {
+  const frag = document.createDocumentFragment();
+  const re = /\^(x[0-9A-Fa-f]{6}|[0-9])/g;
+  let last = 0, color = null, m;
+  const push = (text) => {
+    if (!text) return;
+    const span = document.createElement('span');
+    if (color) span.style.color = color;
+    span.textContent = text;
+    frag.append(span);
+  };
+  while ((m = re.exec(str))) {
+    push(str.slice(last, m.index));
+    color = m[1][0] === 'x' ? `#${m[1].slice(1)}` : CODE_COLORS[Number(m[1])];
+    last = re.lastIndex;
+  }
+  push(str.slice(last));
+  return frag;
+}
+export function stripColors(str) { return String(str ?? '').replace(/\^(x[0-9A-Fa-f]{6}|[0-9])/g, ''); }
+
+export function fmtNum(v) {
+  if (typeof v !== 'number' || !isFinite(v)) return String(v);
+  const a = Math.abs(v);
+  if (a >= 1e6) return (v / 1e6).toFixed(2) + 'M';
+  if (a >= 1e4) return Math.round(v).toLocaleString();
+  if (Number.isInteger(v)) return String(v);
+  return v.toFixed(a < 10 ? 2 : 1);
+}
+export function fmtDelta(d) {
+  const diff = d.after - d.before;
+  const pct = d.before !== 0 ? ` (${diff > 0 ? '+' : ''}${(diff / Math.abs(d.before) * 100).toFixed(1)}%)` : '';
+  return `${diff > 0 ? '+' : ''}${fmtNum(diff)}${pct}`;
+}
+
+// ---------------------------------------------------------------- api
+export async function api(cmd, args = {}) {
+  const res = await fetch('/api/cmd', {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json', 'X-PoB-Token': TOKEN || '' },
+    body: JSON.stringify({ cmd, args }),
+  });
+  let body;
+  try { body = await res.json(); } catch { throw new Error(`HTTP ${res.status}`); }
+  if (!body.ok) throw new Error(body.error || `HTTP ${res.status}`);
+  return body.result;
+}
+
+// Run a command and report errors as a toast instead of throwing.
+export async function act(cmd, args) {
+  try { return await api(cmd, args); } catch (e) { toast(`${cmd}: ${e.message}`, true); return undefined; }
+}
+
+let toastTimer;
+export function toast(msg, isError) {
+  const el = document.getElementById('toast');
+  el.textContent = msg;
+  el.style.borderColor = isError ? 'var(--bad)' : 'var(--claude)';
+  el.hidden = false;
+  clearTimeout(toastTimer);
+  toastTimer = setTimeout(() => { el.hidden = true; }, isError ? 6000 : 3500);
+}
+
+// ---------------------------------------------------------------- state
+export const store = { state: null, prevStats: null, lastChange: null };
+let refreshing = null;
+let refreshAgain = false;
+export async function refresh() {
+  if (refreshing) { refreshAgain = true; return refreshing; }
+  refreshing = (async () => {
+    do {
+      refreshAgain = false;
+      try {
+        const s = await api('state');
+        store.prevStats = store.state ? store.state.stats : null;
+        store.state = s;
+        renderAll();
+      } catch (e) {
+        toast(`state: ${e.message}`, true);
+      }
+    } while (refreshAgain);
+    refreshing = null;
+  })();
+  return refreshing;
+}
+
+function renderAll() {
+  const s = store.state;
+  renderTopbar(s);
+  renderMainSkill(s);
+  renderStats(s);
+  renderTree(s, store.lastChange);
+  renderActiveTab();
+}
+
+let activeTab = 'tree';
+function renderActiveTab() {
+  const s = store.state;
+  if (!s) return;
+  const el = document.getElementById(`tab-${activeTab}`);
+  if (activeTab === 'skills') renderSkills(el, s);
+  else if (activeTab === 'items') renderItems(el, s);
+  else if (activeTab === 'config') renderConfig(el, s);
+}
+for (const btn of document.querySelectorAll('#tabs button')) {
+  btn.addEventListener('click', () => {
+    activeTab = btn.dataset.tab;
+    for (const b of document.querySelectorAll('#tabs button')) b.classList.toggle('active', b === btn);
+    for (const t of document.querySelectorAll('.tab')) t.classList.toggle('active', t.id === `tab-${activeTab}`);
+    if (activeTab === 'tree') renderTree(store.state, null);
+    renderActiveTab();
+  });
+}
+
+// ---------------------------------------------------------------- top bar
+function renderTopbar(s) {
+  const m = s.meta;
+  document.getElementById('buildName').textContent = m.buildName || 'Build';
+  const cls = document.getElementById('classSelect');
+  cls.replaceChildren(...m.classes.map((c) => h('option', { value: c.id, text: c.name, selected: c.name === m.className })));
+  const asc = document.getElementById('ascendSelect');
+  const cur = m.classes.find((c) => c.name === m.className);
+  asc.replaceChildren(h('option', { value: 0, text: 'No ascendancy', selected: !m.ascendClassName || m.ascendClassId === 0 }),
+    ...(cur ? cur.ascendancies : []).map((a) => h('option', { value: a.id, text: a.name, selected: a.name === m.ascendClassName })));
+  const lvl = document.getElementById('levelInput');
+  if (document.activeElement !== lvl) lvl.value = m.level;
+  document.getElementById('levelAuto').checked = !!m.levelAuto;
+  const pts = [`Points ${m.pointsUsed}/${m.pointsMax}`];
+  if (m.ascPointsMax !== undefined) pts.push(`Asc ${m.ascPointsUsed}/${m.ascPointsMax}`);
+  document.getElementById('points').textContent = pts.join(' · ');
+  document.getElementById('undoBtn').disabled = !s.canUndo;
+}
+// Class changes on an unconnected tree need confirmation; the daemon says so with "force:true" in the error.
+async function actConfirmForce(cmd, args) {
+  try {
+    return await api(cmd, args);
+  } catch (e) {
+    if (/force:true/.test(e.message) && confirm(`${e.message}\n\nReset the tree and continue?`)) return act(cmd, { ...args, force: true });
+    toast(`${cmd}: ${e.message}`, true);
+    renderTopbar(store.state); // put the dropdowns back
+    return undefined;
+  }
+}
+document.getElementById('classSelect').addEventListener('change', (e) => actConfirmForce('setClass', { id: Number(e.target.value) }));
+document.getElementById('ascendSelect').addEventListener('change', (e) => actConfirmForce('setAscendancy', { id: Number(e.target.value) }));
+document.getElementById('levelInput').addEventListener('change', (e) => act('setLevel', { level: Number(e.target.value) }));
+document.getElementById('levelAuto').addEventListener('change', (e) => {
+  if (e.target.checked) act('setLevel', { auto: true });
+  else act('setLevel', { level: Number(document.getElementById('levelInput').value) });
+});
+document.getElementById('buildName').addEventListener('click', () => {
+  const name = prompt('Build name', store.state?.meta?.buildName || '');
+  if (name && name.trim()) act('setBuildName', { name: name.trim() });
+});
+document.getElementById('undoBtn').addEventListener('click', () => act('undo'));
+document.addEventListener('keydown', (e) => {
+  if ((e.ctrlKey || e.metaKey) && e.key === 'z' && !['INPUT', 'TEXTAREA'].includes(document.activeElement?.tagName)) {
+    e.preventDefault();
+    act('undo');
+  }
+});
+
+// ---------------------------------------------------------------- import / export
+const dlg = document.getElementById('ioDialog');
+document.getElementById('importBtn').addEventListener('click', () => {
+  dlg.dataset.mode = 'import';
+  document.getElementById('ioTitle').textContent = 'Import build (PoB code or XML)';
+  document.getElementById('ioText').value = '';
+  document.getElementById('ioError').textContent = '';
+  document.getElementById('ioOk').hidden = false;
+  dlg.showModal();
+});
+document.getElementById('exportBtn').addEventListener('click', async () => {
+  const r = await act('exportCode');
+  if (!r) return;
+  dlg.dataset.mode = 'export';
+  document.getElementById('ioTitle').textContent = 'Export build code';
+  document.getElementById('ioText').value = r.code;
+  document.getElementById('ioError').textContent = '';
+  document.getElementById('ioOk').hidden = true;
+  dlg.showModal();
+  document.getElementById('ioText').select();
+});
+document.getElementById('ioOk').addEventListener('click', async (e) => {
+  if (dlg.dataset.mode !== 'import') return;
+  e.preventDefault();
+  const text = document.getElementById('ioText').value.trim();
+  try {
+    await api('importCode', { code: text });
+    dlg.close();
+  } catch (err) {
+    document.getElementById('ioError').textContent = err.message;
+  }
+});
+
+// ---------------------------------------------------------------- sidebar
+function renderMainSkill(s) {
+  const box = document.getElementById('mainSkill');
+  const ms = s.mainSkill;
+  if (!ms || !ms.groups.length) { box.replaceChildren(h('div', { class: 'muted', text: 'No skills yet' })); return; }
+  const kids = [h('select', { title: 'Main skill group', onchange: (e) => act('setMainSkill', { group: Number(e.target.value) }) },
+    ms.groups.map((g) => h('option', { value: g.index, text: g.label, selected: g.index === ms.group })))];
+  if (ms.skills && ms.skills.length > 1) {
+    kids.push(h('select', { title: 'Active skill in group', onchange: (e) => act('setMainSkill', { group: ms.group, skill: Number(e.target.value) }) },
+      ms.skills.map((sk) => h('option', { value: sk.index, text: sk.label, selected: sk.index === ms.skill }))));
+  }
+  if (ms.parts && ms.parts.length > 1) {
+    kids.push(h('select', { title: 'Skill part', onchange: (e) => act('setMainSkill', { group: ms.group, skill: ms.skill, part: Number(e.target.value) }) },
+      ms.parts.map((p) => h('option', { value: p.index, text: p.label, selected: p.index === ms.part }))));
+  }
+  if (ms.minionSkills && ms.minionSkills.length > 1) {
+    kids.push(h('select', { title: 'Minion skill', onchange: (e) => act('setMainSkill', { group: ms.group, skill: ms.skill, minionSkill: Number(e.target.value) }) },
+      ms.minionSkills.map((p) => h('option', { value: p.index, text: p.label, selected: p.index === ms.minionSkill }))));
+  }
+  box.replaceChildren(...kids);
+}
+
+function renderStats(s) {
+  const prev = new Map();
+  for (const line of store.prevStats || []) if (line.key) prev.set(line.key, line.num);
+  const box = document.getElementById('stats');
+  box.replaceChildren(...s.stats.map((line) => {
+    if (line.gap) return h('div', { class: 'gap' });
+    if (line.warn) return h('div', { class: 'warn', text: stripColors(line.warn) });
+    if (line.text !== undefined) return h('div', { class: 'line', style: { justifyContent: line.align === 'CENTER_X' ? 'center' : 'flex-start' } }, colorText(line.text));
+    const el = h('div', { class: 'line', title: line.key || '' },
+      h('span', { class: 'label' }, colorText(line.label)),
+      h('span', { class: 'value' }, colorText(line.value)));
+    if (line.key && prev.has(line.key) && typeof line.num === 'number' && prev.get(line.key) !== line.num) {
+      const better = line.lowerIsBetter ? line.num < prev.get(line.key) : line.num > prev.get(line.key);
+      el.classList.add(better ? 'flash-up' : 'flash-down');
+    }
+    return el;
+  }));
+}
+
+// ---------------------------------------------------------------- change log
+function addChange(ch) {
+  const ol = document.getElementById('changeLog');
+  const actor = ch.actor || 'system';
+  const li = h('li', { class: actor },
+    h('div', { class: 'who' }, h('b', { text: actor === 'claude' ? 'Claude' : actor === 'you' ? 'You' : 'System' }), ` · #${ch.rev} · ${new Date().toLocaleTimeString()}`),
+    h('div', { text: ch.summary }),
+    ch.deltas && ch.deltas.length ? h('ul', { class: 'deltas' }, ch.deltas.slice(0, 8).map((d) =>
+      h('li', { class: (d.lowerIsBetter ? d.after < d.before : d.after > d.before) ? 'up' : 'down', text: `${d.label}: ${fmtNum(d.before)} → ${fmtNum(d.after)} (${fmtDelta(d)})` }))) : null);
+  ol.prepend(li);
+  while (ol.children.length > 200) ol.lastChild.remove();
+  if (actor === 'claude') toast(`Claude: ${ch.summary}`);
+}
+
+// ---------------------------------------------------------------- events
+const conn = document.getElementById('conn');
+async function listen() {
+  for (;;) {
+    try {
+      const res = await fetch('/api/events', { headers: { 'X-PoB-Token': TOKEN || '' } });
+      if (res.status === 401) { conn.textContent = 'bad token: reopen the URL the server printed'; conn.className = 'pill bad'; return; }
+      if (!res.ok || !res.body) throw new Error(`HTTP ${res.status}`);
+      conn.textContent = 'live'; conn.className = 'pill ok';
+      refresh();
+      const reader = res.body.pipeThrough(new TextDecoderStream()).getReader();
+      let buf = '';
+      for (;;) {
+        const { value, done } = await reader.read();
+        if (done) break;
+        buf += value;
+        let idx;
+        while ((idx = buf.indexOf('\n\n')) >= 0) {
+          const block = buf.slice(0, idx);
+          buf = buf.slice(idx + 2);
+          let ev = 'message', data = '';
+          for (const line of block.split('\n')) {
+            if (line.startsWith('event: ')) ev = line.slice(7);
+            else if (line.startsWith('data: ')) data += line.slice(6);
+          }
+          if (ev === 'change' && data) {
+            const ch = JSON.parse(data);
+            store.lastChange = ch;
+            addChange(ch);
+            refresh();
+          }
+        }
+      }
+    } catch { /* fall through to reconnect */ }
+    conn.textContent = 'reconnecting…'; conn.className = 'pill bad';
+    await new Promise((r) => setTimeout(r, 1500));
+  }
+}
+
+if (!TOKEN) {
+  conn.textContent = 'no token: open the URL the server printed'; conn.className = 'pill bad';
+} else {
+  initTree();
+  listen();
+}

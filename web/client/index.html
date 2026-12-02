@@ -1,0 +1,79 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>PoBrowser2</title>
+<link rel="stylesheet" href="style.css">
+<link rel="stylesheet" href="tree.css">
+<link rel="stylesheet" href="skills.css">
+<link rel="stylesheet" href="items.css">
+<link rel="stylesheet" href="config.css">
+<script type="module" src="app.js"></script>
+</head>
+<body>
+<header id="topbar">
+  <div class="group">
+    <strong id="buildName" title="Click to rename" style="cursor:pointer">…</strong>
+    <select id="classSelect" title="Class"></select>
+    <select id="ascendSelect" title="Ascendancy"></select>
+    <label>Level <input id="levelInput" type="number" min="1" max="100" step="1"></label>
+    <label title="Estimate level from points spent"><input id="levelAuto" type="checkbox"> auto</label>
+    <span id="points" class="muted"></span>
+  </div>
+  <div class="group">
+    <button id="undoBtn" title="Undo last change (Ctrl+Z)">Undo</button>
+    <button id="importBtn">Import</button>
+    <button id="exportBtn">Export</button>
+    <span id="conn" class="pill">connecting…</span>
+  </div>
+</header>
+
+<main id="layout">
+  <aside id="sidebar">
+    <section id="mainSkill"></section>
+    <section id="stats"></section>
+  </aside>
+
+  <section id="center">
+    <nav id="tabs">
+      <button data-tab="tree" class="active">Tree</button>
+      <button data-tab="skills">Skills</button>
+      <button data-tab="items">Items</button>
+      <button data-tab="config">Config</button>
+    </nav>
+    <div id="tab-tree" class="tab active">
+      <div id="treeToolbar">
+        <input id="treeSearch" type="search" placeholder="Search nodes…">
+        <span id="treeSearchCount" class="muted"></span>
+        <button id="treeFit">Fit</button>
+        <span class="muted hint">Click: allocate/refund · Drag: pan · Wheel: zoom</span>
+      </div>
+      <div id="treeWrap"><canvas id="treeCanvas"></canvas><div id="treeTip" class="tip" hidden></div></div>
+    </div>
+    <div id="tab-skills" class="tab"></div>
+    <div id="tab-items" class="tab"></div>
+    <div id="tab-config" class="tab"></div>
+  </section>
+
+  <aside id="changes">
+    <h3>Changes</h3>
+    <ol id="changeLog"></ol>
+  </aside>
+</main>
+
+<dialog id="ioDialog">
+  <form method="dialog">
+    <h3 id="ioTitle"></h3>
+    <textarea id="ioText" rows="10" spellcheck="false"></textarea>
+    <p id="ioError" class="error"></p>
+    <menu>
+      <button value="cancel">Close</button>
+      <button id="ioOk" value="ok">OK</button>
+    </menu>
+  </form>
+</dialog>
+
+<div id="toast" hidden></div>
+</body>
+</html>
