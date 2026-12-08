@@ -41,7 +41,7 @@ end
 local function unsupportedLines(text)
 	local bad = {}
 	for line in (text or ""):gmatch("([^\n]*)\n?") do
-		local stripped = StripEscapes(line):match("^%s*(.-)%s*$")
+		local stripped = ctx.trim(StripEscapes(line))
 		if stripped ~= "" then
 			local mods, extra = modLib.parseMod(stripped)
 			if not mods or extra then bad[#bad + 1] = stripped end
@@ -205,6 +205,7 @@ ctx.register("setCustomMods", function(args)
 	if type(args.text) ~= "string" then error("text must be a string (one modifier per line)", 0) end
 	if #args.text > MAX_CUSTOM_MODS then error("text is too long (max " .. MAX_CUSTOM_MODS .. " characters)", 0) end
 	local text = args.text:gsub("\r\n?", "\n")
+	ctx.checkLines(text, "custom modifier text")
 	local list = configSet().customModsList
 	local bi = tonumber(args.block or 1)
 	if not bi or not list[bi] then

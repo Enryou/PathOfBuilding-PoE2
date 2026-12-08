@@ -169,6 +169,23 @@ function ctx.trim(s)
 	return s:sub(i, j)
 end
 
+-- Upstream modLib.parseMod is quadratic in line length (a 10k-char line takes ~2 s), so untrusted text that
+-- PoB will parse as mods (item text in builds, custom modifiers) gets a per-line cap and a total budget.
+-- Real builds: lines are ~50 chars, and a 26 KB build uses ~0.5% of the budget.
+local MAX_LINE = 4096
+local LINE_WORK_BUDGET = 2.5e8 -- sum of squared line lengths; ~5 s of parseMod at worst. verify this: one machine
+function ctx.checkLines(text, what)
+	local work, pos, n = 0, 1, #text
+	while pos <= n do
+		local nl = text:find("\n", pos, true) or (n + 1)
+		local len = nl - pos
+		if len > MAX_LINE then error(what .. " has a line longer than " .. MAX_LINE .. " characters", 0) end
+		work = work + len * len
+		if work > LINE_WORK_BUDGET then error(what .. " has too much long-line text", 0) end
+		pos = nl + 1
+	end
+end
+
 -- Register a command. opts.mutates = true wraps it in snapshot/recalc/delta/undo handling.
 -- A mutating handler returns (result, summaryString). Returning (nil, false) means "nothing changed".
 function ctx.register(name, fn, opts)

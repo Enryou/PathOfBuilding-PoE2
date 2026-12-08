@@ -122,6 +122,7 @@ local function decodeInput(code)
 		end
 		error("not a valid PoB code: no <PathOfBuilding2> build data inside", 0)
 	end
+	ctx.checkLines(xml, "build data")
 	return (checkXML(xml))
 end
 
