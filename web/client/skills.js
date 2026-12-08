@@ -1,7 +1,7 @@
 // Skills tab: socket groups, gems, gem autocomplete and paste-a-group.
 // The whole tab is rebuilt on every state refresh, so UI state that must survive a rebuild
 // (focus/caret, uncommitted text, open autocomplete, paste box) lives in `ui` or is carried over in renderSkills.
-import { h, api, act, refresh } from './app.js';
+import { h, api, act, refresh, colorText } from './app.js';
 import { impactBox, pruneImpactCache, flashEl } from './items.js';
 
 const WEAPON_SETS = ['Both', 'Set 1', 'Set 2'];
@@ -16,6 +16,15 @@ const ui = {
   impactOpen: new Set(),
   impactMore: new Set(),
   impactCache: new Map(),
+  // Gem cards (keyed by impactKey(g, gem)) and per-group calc panels (impactKey(g)) that are open,
+  // calc subsections the user collapsed or expanded (`${groupKey}|${label}` -> open), and their fetched data.
+  cardOpen: new Set(),
+  statsOpen: new Set(),
+  subOpen: new Map(),
+  detailCache: new Map(),
+  detailLast: new Map(), // last rendered result per key, shown while a newer rev loads
+  boot: null,
+  lastRev: 0,
 };
 let rendering = false;
 let lastEl = null, lastState = null; // to re-render after an impact toggle
@@ -27,7 +36,17 @@ const busy = new Map(); // key -> { rev, done }
 export function renderSkills(el, state) {
   lastEl = el;
   lastState = state;
+  // rev restarts at 0 when the engine restarts: drop results from the old engine.
+  const boot = state.bootId ?? '';
+  if (ui.boot !== null && (boot !== ui.boot || state.rev < ui.lastRev)) { ui.impactCache.clear(); ui.detailCache.clear(); ui.detailLast.clear(); }
+  ui.boot = boot;
+  ui.lastRev = state.rev;
   pruneImpactCache(ui.impactCache, state.rev);
+  pruneImpactCache(ui.detailCache, state.rev);
+  for (const k of ui.detailLast.keys()) {
+    const [kind, key] = [k.slice(0, k.indexOf('|')), k.slice(k.indexOf('|') + 1)];
+    if (!(kind === 'card' ? ui.cardOpen : ui.statsOpen).has(key)) ui.detailLast.delete(k);
+  }
   for (const [key, b] of busy) if (b.done && state.rev > b.rev) busy.delete(key);
   const focused = captureFocus(el);
   const scroll = el.scrollTop;
@@ -67,6 +86,63 @@ function impactButton(key, text, attrs) {
 
 function impactFor(key, cmd, args) {
   return impactBox(ui.impactCache, key, lastState.rev, () => api(cmd, args), ui.impactMore.has(key), () => toggleSet(ui.impactMore, key));
+}
+
+// ---------------------------------------------------------------- gem card and skill stats
+// Read-only results fetched per state rev, kept in ui.detailCache (same entry shape as the impact cache).
+function detailBox(key, fetch, render) {
+  const box = h('div', { class: 'sk-detail' });
+  const rev = lastState.rev;
+  const show = () => {
+    let e = ui.detailCache.get(key);
+    if (e && !e.promise && (e.rev >= rev || e.asked === rev)) {
+      ui.detailLast.set(key, e);
+      box.classList.remove('sk-stale');
+      box.replaceChildren(...(e.err ? [h('span', { class: 'error', text: e.err })] : render(e.res)));
+      return;
+    }
+    if (!e || !e.promise) {
+      e = { rev, asked: rev };
+      e.promise = fetch().then((res) => { e.res = res; e.rev = res.rev; }, (err) => { e.err = err.message; })
+        .finally(() => { e.promise = null; });
+      ui.detailCache.set(key, e);
+    }
+    if (!box.firstChild) {
+      // Keep the previous result on screen (dimmed) so the layout and scroll position don't jump.
+      const last = ui.detailLast.get(key);
+      if (last && !last.err) { box.classList.add('sk-stale'); box.append(...render(last.res)); }
+      else box.append(h('span', { class: 'muted', text: 'Loading…' }));
+    }
+    e.promise.then(() => { if (box.isConnected) show(); });
+  };
+  show();
+  return box;
+}
+
+// PoB's gem tooltip lines; sizes 20+ are the title.
+function cardContent(res) {
+  return [h('div', { class: 'sk-card' }, res.lines.map((l) => (l.sep
+    ? h('hr')
+    : h('div', { class: l.size >= 20 ? 'sk-card-title' : 'sk-card-line' }, colorText(l.text)))))];
+}
+
+function statsContent(gk, res) {
+  const head = h('div', { class: 'sk-stats-head' },
+    h('b', { text: res.skill ? `Stats: ${res.skill}` : 'Stats' }),
+    res.note ? h('span', { class: 'muted', text: ` (${res.note})` }) : null);
+  if (res.reason) return [head, h('span', { class: 'muted', text: res.reason })];
+  if (!res.sections.length) return [head, h('span', { class: 'muted', text: 'No stats for this skill' })];
+  const subs = res.sections.flatMap((s) => s.subs.map((sub) => {
+    const key = `${gk}|${sub.label}`;
+    const open = ui.subOpen.has(key) ? ui.subOpen.get(key) : !sub.collapsed;
+    const ncols = Math.max(...sub.rows.map((r) => r.cells.length));
+    return h('details', { class: 'sk-calc', open, ontoggle: (e) => ui.subOpen.set(key, e.target.open) },
+      h('summary', null, h('span', { class: 'sk-calc-label', text: sub.label }), sub.extra ? h('span', { class: 'sk-calc-extra' }, colorText(sub.extra)) : null),
+      h('table', { class: 'sk-calc-table' }, h('tbody', null, sub.rows.map((r) => h('tr', null,
+        h('th', null, r.label ? colorText(`${r.color || ''}${r.label}`) : null),
+        ...Array.from({ length: ncols }, (_, i) => h('td', null, colorText(r.cells[i] || ''))))))));
+  }));
+  return [head, ...subs];
 }
 
 // ---------------------------------------------------------------- mutations
@@ -111,6 +187,11 @@ function groupCard(g) {
     checkbox('Enabled', g.enabled, off, (v) => mutate(g, 'setGroup', { group: g.index, enabled: v })),
     checkbox('Full DPS', g.includeInFullDPS, off, (v) => mutate(g, 'setGroup', { group: g.index, includeInFullDPS: v })),
     weaponSet,
+    h('button', {
+      class: `sk-stats-btn${ui.statsOpen.has(impactKey(g)) ? ' active' : ''}`, text: 'Stats', 'data-key': `stats|${impactKey(g)}`,
+      title: "This skill's calculated stats (PoB's Calcs tab offence sections)",
+      onclick: () => toggleSet(ui.statsOpen, impactKey(g)),
+    }),
     impactButton(impactKey(g), 'Impact', g.isMain
       ? { disabled: true, title: 'The main skill group is always calculated, even when disabled: use the per-gem Δ buttons' }
       : { title: 'What the build loses if this group is disabled' }),
@@ -133,6 +214,7 @@ function groupCard(g) {
     header,
     info.length ? h('div', { class: 'row sk-info' }, info) : null,
     ui.impactOpen.has(gk) && !g.isMain ? impactFor(gk, 'groupImpact', { group: g.index }) : null,
+    ui.statsOpen.has(gk) ? detailBox(`stats|${gk}`, () => api('skillCalcs', { group: g.index, expectLabel: g.displayLabel }), (res) => statsContent(gk, res)) : null,
     gemTable(g),
     h('div', { class: 'sk-add' },
       gemPicker(`${k}.add`, 'Add gem…', undefined, (gem) => mutate(g, 'addGem', { group: g.index, ...gemRef(gem) }), g.displayLabel)));
@@ -146,9 +228,15 @@ function gemTable(g) {
       h('th', { text: 'On' }), h('th', { text: 'Count' }), h('th'), h('th'))),
     h('tbody', null, g.gems.flatMap((gem) => {
       const key = impactKey(g, gem);
-      const row = gemRow(g, gem, key);
-      if (!ui.impactOpen.has(key)) return [row];
-      return [row, h('tr', { class: 'sk-impact-row' }, h('td'), h('td', { colspan: 7 }, impactFor(key, 'gemImpact', { group: g.index, gem: gem.index })))];
+      const rows = [gemRow(g, gem, key)];
+      if (ui.cardOpen.has(key)) {
+        rows.push(h('tr', { class: 'sk-card-row' }, h('td'), h('td', { colspan: 7 },
+          detailBox(`card|${key}`, () => api('gemTooltip', { group: g.index, gem: gem.index, expectLabel: g.displayLabel, expectName: gem.name }), cardContent))));
+      }
+      if (ui.impactOpen.has(key)) {
+        rows.push(h('tr', { class: 'sk-impact-row' }, h('td'), h('td', { colspan: 7 }, impactFor(key, 'gemImpact', { group: g.index, gem: gem.index }))));
+      }
+      return rows;
     })));
 }
 
@@ -165,7 +253,10 @@ function gemRow(g, gem, impactKeyStr) {
   return h('tr', { class: `${gem.enabled ? '' : 'sk-gem-off'}${gem.support ? ' sk-support' : ''}`, 'data-group': g.index, 'data-gem': gem.index },
     h('td', null, h('span', { class: 'sk-dot', style: { backgroundColor: gem.color } })),
     h('td', { class: 'sk-name' },
-      h('span', { text: gem.name, style: { color: gem.color } }), ...extra,
+      h('button', {
+        class: `sk-gem-name${ui.cardOpen.has(impactKeyStr) ? ' active' : ''}`, text: gem.name, style: { color: gem.color },
+        title: 'Show the gem card', 'data-key': `card|${impactKeyStr}`, onclick: () => toggleSet(ui.cardOpen, impactKeyStr),
+      }), ...extra,
       gem.errMsg ? h('div', { class: 'error sk-err', text: gem.errMsg }) : null),
     h('td', null, numInput(`${k}.level`, ident, gem.level, gem.locked, (v) => set({ level: v }))),
     h('td', null, numInput(`${k}.quality`, ident, gem.quality, gem.locked, (v) => set({ quality: v }))),

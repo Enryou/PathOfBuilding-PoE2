@@ -16,8 +16,6 @@
 .sk-gems td:first-child { width: 14px; }
 .sk-dot { display: inline-block; width: 10px; height: 10px; border-radius: 50%; }
 .sk-name { width: 100%; }
-.sk-support .sk-name > span:first-child { font-style: italic; }
-.sk-gem-off .sk-name > span:first-child { text-decoration: line-through; opacity: .6; }
 .sk-tag { margin-left: 6px; font-size: 11px; color: var(--muted); }
 .sk-corrupt { color: var(--bad); }
 .sk-err { font-size: 12px; }
@@ -44,3 +42,24 @@
 .sk-impact-row td { padding-top: 0; }
 .sk-flash { animation: skFlash 1.5s ease-out; }
 @keyframes skFlash { from { background: rgba(200, 164, 90, .35); } to { background: transparent; } }
+
+/* gem card (PoB's gem tooltip) and per-skill calc stats */
+.sk-gem-name { background: none; border: 0; padding: 0; font: inherit; text-align: left; cursor: pointer; }
+.sk-gem-name:hover, .sk-gem-name.active { text-decoration: underline; }
+.sk-support .sk-gem-name { font-style: italic; }
+.sk-gem-off .sk-gem-name { text-decoration: line-through; opacity: .6; }
+.sk-card-row td { padding-top: 0; }
+.sk-card { background: #0c0c0d; border: 1px solid #74cabf55; border-radius: 4px; padding: 6px 10px; max-width: 600px; margin: 2px 0 6px; }
+.sk-card-title { font-size: 15px; font-weight: 600; }
+.sk-card-line { font-size: 12px; }
+.sk-card hr { border: 0; border-top: 1px solid var(--border); margin: 4px 0; }
+.sk-detail { margin: 4px 0; }
+.sk-stats-head { margin: 4px 0; }
+.sk-calc { margin: 2px 0; }
+.sk-calc summary { cursor: pointer; color: #e07030; }
+.sk-calc-label { font-weight: 600; }
+.sk-calc-extra { margin-left: 10px; color: var(--text); }
+.sk-calc-table { width: auto; border-collapse: collapse; margin: 2px 0 6px 12px; font-size: 12px; }
+.sk-calc-table th { text-align: right; font-weight: normal; color: var(--muted); padding: 1px 10px 1px 0; white-space: nowrap; }
+.sk-calc-table td { padding: 1px 10px; border-left: 1px solid #e0703044; white-space: nowrap; }
+.sk-stale { opacity: .55; }

@@ -479,6 +479,162 @@ ctx.register("groupImpact", function(args)
 	return res
 end)
 
+---------------------------------------------------------------- gem card and per-skill calcs
+
+local GemTooltip = LoadModule("Classes/GemTooltip")
+
+-- Stand-in for PoB's Tooltip control that records lines instead of drawing them. Text keeps PoB's ^ colour
+-- codes; the browser renders them with colorText (textContent only).
+local function recordTooltip(fill)
+	local lines = {}
+	local tt = {}
+	function tt:AddLine(size, text)
+		if text == nil then return end
+		-- Carry a ^x colour onto continuation lines, as Tooltip:AddLine does (src/Classes/Tooltip.lua:176-190).
+		local colour
+		for line in (tostring(text) .. "\n"):gmatch("([^\n]*)\n") do
+			if colour then line = colour .. line end
+			for pos, code in line:gmatch("()%^(.)") do
+				if code == "x" and line:sub(pos + 2, pos + 7):match("^%x%x%x%x%x%x$") then
+					colour = line:sub(pos, pos + 7)
+				elseif code == "7" then
+					colour = nil
+				end
+			end
+			lines[#lines + 1] = { size = size, text = line }
+		end
+	end
+	function tt:AddSeparator()
+		if #lines > 0 and not lines[#lines].sep then lines[#lines + 1] = { sep = true } end
+	end
+	function tt:AddBuildPlannerNote() end
+	fill(tt)
+	while #lines > 0 and (lines[#lines].sep or lines[#lines].text == "") do lines[#lines] = nil end
+	return lines
+end
+
+-- The gem card PoB shows when hovering a gem in the Skills tab (GemSelectControl -> GemTooltip.AddGemTooltip).
+ctx.register("gemTooltip", function(args)
+	local g, gi = findGroup(args.group)
+	local gem, j = findGem(g, args.gem)
+	checkExpected(g, gem, args)
+	if not gem.gemData then error(gemName(gem) .. " has no gem data to show", 0) end
+	-- AddGemTooltip writes a Spectre/Companion's reservation into the shared grantedEffect.levels table
+	-- (GemTooltip.lua:143/145), which later calcs read. Put those two fields back afterwards.
+	local level = (gem.displayEffect or gem).level
+	local saved = {}
+	for _, ge in ipairs({ gem.gemData.grantedEffect, unpack(gem.gemData.additionalGrantedEffects or {}) }) do
+		local lvl = ge.levels and ge.levels[level]
+		if lvl then saved[#saved + 1] = { lvl, lvl.spiritReservationFlat, lvl.spiritReservationPercent } end
+	end
+	local ok, lines = pcall(recordTooltip, function(tt) GemTooltip.AddGemTooltip(tt, build, gem) end)
+	for _, s in ipairs(saved) do s[1].spiritReservationFlat, s[1].spiritReservationPercent = s[2], s[3] end
+	if not ok then error(lines, 0) end
+	return { rev = ctx.rev, group = gi, gem = j, name = gemName(gem), lines = lines }
+end)
+
+-- The offence sections of PoB's Calcs tab (Modules/CalcSections.lua) for one skill group, rendered with the same
+-- flag checks (CalcsTab:CheckFlag) and cell formatter (formatCalcStr) the Calcs tab draws with.
+-- PoB computes these in a separate "CALCS" pass for calcsTab.input.skill_number, using the Calcs tab's own
+-- selections (the *Calcs fields below). Here that pass runs for the requested group with the main-skill choices
+-- (active skill, stat set, part, minion...) copied into those fields, and is then thrown away: the selection
+-- fields, skill_number and env are all put back, so the build is unchanged.
+local GROUP_CALCS = { mainActiveSkillCalcs = "mainActiveSkill", displaySkillListCalcs = false }
+local GEM_CALCS = { -- CalcSetup.lua / CalcActiveSkill.lua read these in CALCS mode
+	statSetCalcs = "statSet", skillPartCalcs = "skillPart", skillMineCountCalcs = "skillMineCount",
+	skillStageCountCalcs = "skillStageCount", skillMinionCalcs = "skillMinion", skillMinionItemSetCalcs = "skillMinionItemSet",
+	skillMinionSkillCalcs = "skillMinionSkill", skillMinionSkillStatSetIndexLookupCalcs = "skillMinionSkillStatSetIndexLookup",
+}
+
+local function snapshotCalcsFields()
+	local saved = {}
+	for _, grp in ipairs(build.skillsTab.socketGroupList) do
+		local vals = {}
+		for f in pairs(GROUP_CALCS) do vals[f] = { grp[f] } end
+		saved[#saved + 1] = { grp, vals }
+		for _, gem in ipairs(grp.gemList) do
+			local gv = {}
+			for f in pairs(GEM_CALCS) do gv[f] = { gem[f] } end
+			saved[#saved + 1] = { gem, gv }
+		end
+	end
+	return function()
+		for _, e in ipairs(saved) do
+			for f, v in pairs(e[2]) do e[1][f] = v[1] end
+		end
+	end
+end
+
+local function copyMainChoices(g)
+	g.mainActiveSkillCalcs = g.mainActiveSkill
+	for _, gem in ipairs(g.gemList) do
+		for f, from in pairs(GEM_CALCS) do
+			local v = gem[from]
+			gem[f] = type(v) == "table" and copyTable(v) or v
+		end
+	end
+end
+
+ctx.register("skillCalcs", function(args)
+	local g, gi = findGroup(args.group)
+	checkExpected(g, nil, args)
+	local ct = build.calcsTab
+	local savedNum, savedEnv, savedOut = ct.input.skill_number, ct.calcsEnv, ct.calcsOutput
+	local restoreFields = snapshotCalcsFields()
+	local ok, res = pcall(function()
+		ct.input.skill_number = gi
+		copyMainChoices(g)
+		local env = ct.calcs.buildOutput(build, "CALCS")
+		ct.calcsEnv = env -- CheckFlag reads it
+		-- Always the player: the Calcs tab's "show minion" toggle is not offered here.
+		local actor = env.player
+		local ms = actor.mainSkill
+		local out = { rev = ctx.rev, group = gi, name = groupName(g), sections = {} }
+		if not ms or not ms.activeEffect then
+			out.reason = "no active skill to calculate"
+			return out
+		end
+		out.skill = ct.calcs.getActiveSkillDisplayName(ms)
+		if g.enabled == false and gi ~= build.mainSocketGroup then out.note = "group is disabled; PoB still calculates it here" end
+		for _, section in ipairs(ct.sectionList) do
+			if section.colour == colorCodes.OFFENCE and ct:CheckFlag(section, actor) then
+				local subs = {}
+				for _, subSec in ipairs(section.subSection) do
+					local rows = {}
+					for _, rowData in ipairs(subSec.data) do
+						if ct:CheckFlag(rowData, actor) then
+							local cells, any = {}, false
+							for c, colData in ipairs(rowData) do
+								local text = ""
+								if colData.format and ct:CheckFlag(colData, actor) then
+									text = formatCalcStr(colData.format, actor, colData)
+									any = any or text:match("%S") ~= nil
+								end
+								cells[c] = text
+							end
+							if any then rows[#rows + 1] = { label = rowData.label, color = rowData.color, cells = cells } end
+						end
+					end
+					if #rows > 0 then
+						subs[#subs + 1] = {
+							label = subSec.label,
+							extra = subSec.data.extra and formatCalcStr(subSec.data.extra, actor) or nil,
+							collapsed = subSec.defaultCollapsed == true,
+							rows = rows,
+						}
+					end
+				end
+				if #subs > 0 then out.sections[#out.sections + 1] = { id = section.id, subs = subs } end
+			end
+		end
+		return out
+	end)
+	ct.input.skill_number, ct.calcsEnv, ct.calcsOutput = savedNum, savedEnv, savedOut
+	restoreFields()
+	if not ok then error(res, 0) end
+	return res
+end)
+
 ---------------------------------------------------------------- state
 
 -- Same strings as buildMode:InsertItemWarnings (Build.lua:2524-2537), deduped (socketLimitWarning repeats labels).
