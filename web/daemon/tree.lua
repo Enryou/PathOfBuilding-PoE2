@@ -176,6 +176,39 @@ end
 ---------------------------------------------------------------- treeData (static geometry)
 local treeDataCache = { version = nil, json = nil }
 
+-- Art references for the client (sprite names resolved by web/.cache/art/<version>/manifest.json, built by
+-- web/bin/build-art). Mirrors PassiveTreeView:Draw (Classes/PassiveTreeView.lua:597-1180). Sizes are PoB's
+-- targetSize values, which are half-extents: DrawAsset draws x - width .. x + width.
+local function overlayNames(o)
+	return o and { alloc = o.alloc, path = o.path, unalloc = o.unalloc } or nil
+end
+
+local function addNodeArt(e, tn, tree)
+	e.icon = tn.icon
+	local ts = tn.targetSize or {}
+	-- PoB gives Normal nodes no targetSize.effect; for the few with an activeEffectImage it draws the shared asset at
+	-- whatever size another node last set on it, which is 380 * scaleImage for every type that sets one. -- verify this
+	local fxw = ts.effect and ts.effect.width or (tn.activeEffectImage and math.floor(380 * tree.scaleImage)) or 0
+	e.ts = { ts.width or 0, ts.overlay and ts.overlay.width or 0, fxw }
+	if tn.type == "AscendClassStart" then
+		local name = "AscendancyMiddle"
+		if tn.ascendancyName and tree.secondaryAscendNameMap and tree.secondaryAscendNameMap[tn.ascendancyName] then
+			name = "Azmeri" .. name
+		end
+		e.ov = { alloc = name, path = name, unalloc = name }
+	elseif tn.nodeOverlay then
+		-- Per-node frames (ascendancy nodes); everything else uses art.overlays[type] (tree.nodeOverlay).
+		e.ov = overlayNames(tn.nodeOverlay)
+	end
+	if tn.activeEffectImage then e.fx = tn.activeEffectImage end
+	if tn.containJewelSocket then e.jsock = true end
+end
+
+local function bgInfo(b, scale)
+	if not b then return nil end
+	return { image = b.image, x = round1(b.x * scale), y = round1(b.y * scale), w = b.width, h = b.height }
+end
+
 local function buildTreeData()
 	local spec, tree = build.spec, build.spec.tree
 	local out = { version = spec.treeVersion, nodes = {}, edges = {}, classes = {} }
@@ -194,6 +227,7 @@ local function buildTreeData()
 			if n.unlockConstraint then e.unlockConstraint = n.unlockConstraint.nodes end
 			if n.classesStart then e.classStart = n.classesStart end
 			if n.isAscendancyStart or n.type == "AscendClassStart" then e.ascStart = true end
+			addNodeArt(e, tn, tree)
 			t_insert(out.nodes, e)
 			minX, minY = math.min(minX, n.x), math.min(minY, n.y)
 			maxX, maxY = math.max(maxX, n.x), math.max(maxY, n.y)
@@ -237,15 +271,44 @@ local function buildTreeData()
 
 	for cid, c in pairs(tree.classes) do
 		local cls = { id = cid, name = c.name, startNodeId = c.startNodeId, ascendancies = {} }
+		if c.background then
+			cls.bg = bgInfo(c.background, tree.scaleImage)
+			local act, bg = c.background.active, c.background.bg
+			if act then cls.bg.active = { w = act.width, h = act.height } end
+			if bg then cls.bg.bg = { w = bg.width, h = bg.height } end
+		end
 		for idx, a in pairs(c.classes) do
 			if idx ~= 0 then
-				t_insert(cls.ascendancies, { id = idx, name = a.name, key = a.id, replace = a.replace, startNodeId = a.startNodeId })
+				t_insert(cls.ascendancies, { id = idx, name = a.name, key = a.id, replace = a.replace, replaceBy = a.replaceBy,
+					startNodeId = a.startNodeId, bg = bgInfo(a.background, tree.scaleImage) })
 			end
 		end
 		t_sort(cls.ascendancies, function(a, b) return a.id < b.id end)
 		t_insert(out.classes, cls)
 	end
 	t_sort(out.classes, function(a, b) return a.id < b.id end)
+
+	local art = { scaleImage = tree.scaleImage, overlays = {}, decor = {}, groups = {} }
+	for typ, o in pairs(tree.nodeOverlay or {}) do art.overlays[typ] = overlayNames(o) end
+	-- OnlyImage nodes are the art in the middle of many groups (drawn at 15% alpha); they are not nodes for the client.
+	for id, tn in pairs(tree.nodes) do
+		if tn.type == "OnlyImage" and tn.activeEffectImage and tn.x then
+			local ts = tn.targetSize or {}
+			t_insert(art.decor, { id = id, x = round1(tn.x), y = round1(tn.y), img = tn.activeEffectImage, w = ts.width or 0,
+				unlockConstraint = tn.unlockConstraint and tn.unlockConstraint.nodes or nil })
+		end
+	end
+	t_sort(art.decor, function(a, b) return a.id < b.id end)
+	-- Group backgrounds (group.background). No 0_1..0_5 group has one; kept for parity with PoB, untested. -- verify this
+	for gid, g in pairs(tree.groups) do
+		if g.background and not g.isProxy then
+			local b = g.background
+			t_insert(art.groups, { id = gid, x = round1(g.x * tree.scaleImage), y = round1(g.y * tree.scaleImage), image = b.image,
+				half = b.isHalfImage ~= nil or nil, offsetX = b.offsetX, offsetY = b.offsetY })
+		end
+	end
+	t_sort(art.groups, function(a, b) return a.id < b.id end)
+	out.art = art
 	return out
 end
 
@@ -273,8 +336,9 @@ ctx.provideState("tree", function()
 	-- (attribute choice, class/ascendancy-switchable node, conquered node).
 	for id, node in pairs(spec.nodes) do
 		local tn = tree.nodes[id]
-		if tn and (node.sd ~= tn.sd or node.dn ~= tn.dn) and node.type ~= "OnlyImage" then
-			overrides[tostring(id)] = { dn = node.dn, sd = node.sd }
+		if tn and (node.sd ~= tn.sd or node.dn ~= tn.dn or node.icon ~= tn.icon) and node.type ~= "OnlyImage" then
+			-- ReplaceNode also swaps the icon (attribute choice, conquered nodes).
+			overrides[tostring(id)] = { dn = node.dn, sd = node.sd, icon = node.icon ~= tn.icon and node.icon or nil }
 		end
 	end
 	local used, ascUsed, _, _, ws1, ws2 = spec:CountAllocNodes()

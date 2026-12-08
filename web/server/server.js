@@ -12,6 +12,7 @@ const fs = require('node:fs');
 const path = require('node:path');
 const crypto = require('node:crypto');
 const { spawn } = require('node:child_process');
+const { artTarget, resolveArtFile } = require('./artpath.js');
 
 const PORT = Number(process.env.POB_WEB_PORT || 49190);
 const HOST = '127.0.0.1';
@@ -20,6 +21,7 @@ const REPO_DIR = path.resolve(WEB_DIR, '..');
 const SRC_DIR = path.join(REPO_DIR, 'src');
 const CLIENT_DIR = path.join(WEB_DIR, 'client');
 const STATE_DIR = path.join(WEB_DIR, '.state');
+const ART_ROOTS = { tree: path.join(WEB_DIR, '.cache', 'art'), pob: path.join(SRC_DIR, 'Assets') };
 const LUAJIT = process.env.POB_LUAJIT || 'luajit';
 const MAX_BODY = 5 * 1024 * 1024;
 const RPC_PREFIX = '\x01RPC ';
@@ -281,6 +283,9 @@ const SECURITY_HEADERS = {
   'X-Content-Type-Options': 'nosniff',
   'Referrer-Policy': 'no-referrer',
   'X-Frame-Options': 'DENY',
+  // Other sites can't embed our responses (e.g. <img src="http://127.0.0.1:49190/art/..."> to detect a running
+  // PoBrowser2). Same-origin use by the client is unaffected.
+  'Cross-Origin-Resource-Policy': 'same-origin',
   'Content-Security-Policy': "default-src 'self'; img-src 'self' data:; style-src 'self' 'unsafe-inline'; connect-src 'self'; frame-ancestors 'none'; base-uri 'none'; form-action 'none'",
 };
 
@@ -301,6 +306,15 @@ function serveStatic(req, res) {
     if (err) return send(res, 404, 'not found');
     send(res, 200, data, { 'Content-Type': MIME[path.extname(file)] || 'application/octet-stream' });
   });
+}
+
+// Game art (see artpath.js). 404 when the cache was not built (web/bin/build-art); the client then falls back.
+async function serveArt(res, target) {
+  const file = await resolveArtFile(target);
+  if (!file) return send(res, 404, 'not found');
+  let data;
+  try { data = await fs.promises.readFile(file); } catch { return send(res, 404, 'not found'); }
+  send(res, 200, data, { 'Content-Type': target.type, 'Cache-Control': target.cache });
 }
 
 function readBody(req) {
@@ -340,6 +354,10 @@ async function handleRequest(req, res) {
 
   if (!url.pathname.startsWith('/api/')) {
     if (req.method !== 'GET') return send(res, 405, 'method not allowed');
+    if (url.pathname.startsWith('/art/')) {
+      const target = artTarget(url.pathname, ART_ROOTS); // WHATWG-normalised but not percent-decoded
+      return target ? serveArt(res, target) : send(res, 404, 'not found');
+    }
     return serveStatic(req, res);
   }
 

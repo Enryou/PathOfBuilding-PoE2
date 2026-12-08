@@ -1,5 +1,7 @@
 // Passive tree panel: canvas renderer, pan/zoom, hover previews, allocate/refund on click, search, change pulses,
 // node power heat map, and 'pob:focused' {kind:'node'} focus requests.
+// Game art (backgrounds, node icons and frames) comes from web/.cache/art/<version>/ (web/bin/build-art); without
+// it, or when zoomed out, nodes are drawn as vector shapes. The art is (c) Grinding Gear Games.
 import { h, api, toast, colorText, fmtNum } from './app.js';
 
 const GOLD = '#c8a45a';
@@ -29,6 +31,10 @@ const TOP_COLOR = '#ffcf4a';
 const TOP_COUNT = 10;
 const FOCUS_COLOR = '#ffffff';
 const FOCUS_MS = 2000;
+const ART_MIN_SCALE = 0.14; // below this zoom (Normal frame < ~15 CSS px), node icons/frames are skipped for vector circles -- verify this (by eye)
+const FX_MIN_SCALE = 0.03; // mastery art is skipped below this zoom (< ~23 CSS px wide); the whole-tree fit is below it on canvases up to ~1000 px tall -- verify this
+const SMALL_PX = 384; // draw an image's small "-s" copy when it is at most this many device pixels wide
+const HALF_GRAY = 'rgba(0,0,0,0.5)'; // PoB's halfGray (^x808080) on opaque icons = 50% black on top
 
 let canvas, g, wrap, tip, searchInput, searchCount;
 let W = 0, H = 0, dpr = 1;
@@ -74,6 +80,16 @@ const power = { gen: 0, running: false, key: null, rev: null, startRev: null, cu
   computed: 0, total: 0, label: '', max: 0, min: 0, results: new Map(), top: new Set() };
 let focusPulse = null; // { id, until }
 let pendingFocus = null; // node id requested before treeData loaded
+
+// Art: manifest for the loaded tree version (null = vector only) and the treeData art section.
+let art = null; // { version, base, q, sprites: { name: [file, w, h, opaque, smallFile] } }
+let artFor = null; // tree version whose manifest was last requested
+let treeArt = null; // treeData.art: { overlays, decor, groups } (absent from an older daemon)
+let fxNodes = []; // nodes with an activeEffectImage
+let artHint;
+const artFallback = { other: [], unalloc: [], alloc: [], ws1: [], ws2: [], ring: [] }; // reused per frame by drawNodeArt
+const EMPTY_MAP = new Map();
+let artMode = false; // this frame draws node art (zoomed in enough and art loaded)
 
 // ---------------------------------------------------------------- init
 export function initTree() {
@@ -124,7 +140,9 @@ function addToolbarControls() {
   powerSeg.title = 'Heat map: change in the stat from allocating each node (refund cost for allocated nodes, in the tooltip)';
   powerProgress = h('span', { class: 'muted tree-power-progress' });
   powerSeg.append(powerProgress);
-  document.getElementById('treeFit').after(attrSeg, wsSeg, powerSeg);
+  artHint = h('span', { class: 'muted tree-art-hint', hidden: true,
+    title: 'Tree art is converted locally from Path of Building\'s files into web/.cache/art (needs python3 + Pillow, zstd, luajit). A server started before art support existed must be restarted.' });
+  document.getElementById('treeFit').after(attrSeg, wsSeg, powerSeg, artHint);
   syncToolbar();
 }
 
@@ -174,6 +192,7 @@ export function renderTree(state) {
   modeOf = new Map(Object.entries(t.allocMode || {}).map(([id, m]) => [Number(id), m]));
   overrides = t.overrides || {};
   if (data) {
+    applyIconOverrides();
     updateLocks();
     updateSearch();
     maybeInitialFit();
@@ -194,6 +213,7 @@ async function loadData(version) {
     toast(`treeData: ${e.message}`, true);
     return;
   }
+  loadArt(data.version); // the version that arrived, which may differ from the one requested
   if (tree) {
     updateLocks();
     updateSearch();
@@ -220,6 +240,8 @@ function prepare(d) {
     n.big = n.type === 'Notable' || n.type === 'Keystone';
     n.clickable = n.type !== 'ClassStart' && n.type !== 'AscendClassStart';
     n.hidden = false;
+    // Ring/label radius when node art is drawn: PoB's frame half-size (targetSize.overlay), a little inside its rim.
+    n.ar = n.ts && n.ts[1] > 1 ? n.ts[1] * 0.9 : n.r; // 0.9 picked from the frame images -- verify this (by eye)
     if (n.unlockConstraint) lockedNodes.push(n);
     if (n.clickable) {
       const key = cellKey(Math.floor(n.x / CELL), Math.floor(n.y / CELL));
@@ -249,9 +271,250 @@ function prepare(d) {
     edgeByPair.set(pairKey(na.id, nb.id), edge);
   }
   data = { version: d.version, bounds: d.bounds, classes: d.classes };
+  treeArt = d.art || null;
+  fxNodes = nodes.filter((n) => n.fx);
+  bindArt();
   const b = d.bounds;
   view.minScale = Math.min(0.02, 0.5 * Math.min((W || 800) / (b.maxX - b.minX), (H || 600) / (b.maxY - b.minY)));
   previewCache.clear();
+}
+
+// ---------------------------------------------------------------- art
+async function loadArt(version) {
+  if (artFor === version) return;
+  artFor = version;
+  art = null;
+  setArtHint('');
+  let m = null;
+  try {
+    const res = await fetch(`/art/tree/${encodeURIComponent(version)}/manifest.json`, { cache: 'no-cache' });
+    if (res.ok) m = await res.json();
+  } catch { /* no art route (older server) or not JSON: fall back to vector drawing */ }
+  if (artFor !== version) return; // a newer tree version was requested meanwhile
+  if (!m || m.format !== 1 || !m.sprites) {
+    // No treeData art section either means an older server/daemon, which also has no /art route.
+    setArtHint(treeArt ? `No tree art: run web/bin/build-art --version ${version}, then reload` : 'Restart the server to draw tree art');
+  } else {
+    art = { version, base: `/art/tree/${encodeURIComponent(version)}/`, q: `?v=${encodeURIComponent(m.stamp || '')}`, sprites: m.sprites };
+    if (!treeArt) setArtHint('Restart the server to draw tree art');
+    bindArt();
+  }
+  requestDraw();
+}
+
+function setArtHint(text) {
+  if (!artHint) return;
+  artHint.textContent = text;
+  artHint.hidden = !text;
+}
+
+// Resolve sprite names to manifest entries once per (treeData, manifest) pair, so drawing does no lookups by name.
+function bindArt() {
+  if (!art || !treeArt || !data || art.version !== data.version) return;
+  const S = art.sprites, ovs = treeArt.overlays || {};
+  for (const n of nodes) {
+    const ov = n.ov || ovs[n.type];
+    n.aIcon = (n.icon && S[n.icon]) || null;
+    n.aOv = ov ? { alloc: S[ov.alloc] || null, path: S[ov.path] || null, unalloc: S[ov.unalloc] || null } : null;
+    n.aFx = (n.fx && S[n.fx]) || null;
+  }
+  for (const d of treeArt.decor || []) d.a = S[d.img] || null;
+  applyIconOverrides();
+}
+
+// Attribute choices and conquered nodes swap the icon (state.tree.overrides[id].icon).
+function applyIconOverrides() {
+  if (!art) return;
+  for (const n of nodes) {
+    const o = overrides[n.id];
+    n.aIconOv = o && o.icon ? art.sprites[o.icon] || null : null;
+  }
+}
+
+function artReady() { return !!(art && treeArt && data && art.version === data.version); }
+
+// Image for a manifest entry, loaded on first use and cached on the entry. devPx = drawn width in device pixels.
+function artImg(e, devPx) {
+  if (e[4] && devPx <= SMALL_PX) return entryImg(e, 'imS', e[4], true) || entryImg(e, 'imB', e[0], false);
+  return entryImg(e, 'imB', e[0], true) || (e[4] ? entryImg(e, 'imS', e[4], true) : null);
+}
+
+function entryImg(e, slot, file, start) {
+  let im = e[slot];
+  if (!im) {
+    if (!start) return null;
+    im = new Image();
+    im.src = art.base + encodeURIComponent(file) + art.q;
+    // Ready only once decoded, so drawImage never decodes a big image synchronously mid-frame. A failed load or
+    // decode stays not-ready (no retry); callers then draw the vector fallback. Whether the browser keeps the decoded
+    // copy of a detached Image for canvas use is not guaranteed by the spec. -- verify this
+    im.decode().then(() => { im.ok = true; requestDraw(); }, () => requestDraw());
+    e[slot] = im;
+  }
+  return im.ok ? im : null;
+}
+
+// Draw entry e centred on (x, y) with half-extents hw, hh in world units (PoB's DrawAsset). Returns false if not loaded.
+function drawArt(e, x, y, hw, hh) {
+  const im = e && artImg(e, 2 * hw * view.scale * dpr);
+  if (!im) return false;
+  g.drawImage(im, x - hw, y - hh, 2 * hw, 2 * hh);
+  return true;
+}
+
+function boxInView(x, y, r, x0, y0, x1, y1) { return x + r >= x0 && x - r <= x1 && y + r >= y0 && y - r <= y1; }
+
+// Class centre art, ascendancy backgrounds and group backgrounds (PassiveTreeView.lua:597-672).
+function drawBackgrounds(x0, y0, x1, y1) {
+  const S = art.sprites;
+  const cls = tree && data.classes.find((c) => c.id === tree.classId);
+  const cur = cls && tree.ascendancyId ? cls.ascendancies.find((a) => a.id === tree.ascendancyId) : null;
+  const curKey = cur ? cur.key : null; // PoB's curAscendClassBaseName
+  const b = cls && cls.bg;
+  if (b && boxInView(b.x, b.y, Math.max(b.w, b.h, b.active ? b.active.w : 0, b.bg ? b.bg.w : 0), x0, y0, x1, y1)) {
+    drawArt(S[cur && cur.bg ? cur.bg.image : b.image], b.x, b.y, b.w, b.h);
+    // The "active" ring is turned so its marker points at the class start node.
+    const start = byId.get(cls.startNodeId);
+    const act = b.active && start && S.BGTreeActive && artImg(S.BGTreeActive, 2 * b.active.w * view.scale * dpr);
+    if (act) {
+      g.save();
+      g.translate(b.x, b.y);
+      g.rotate(Math.PI / 2 + Math.atan2(start.y - b.y, start.x - b.x));
+      g.drawImage(act, -b.active.w, -b.active.h, 2 * b.active.w, 2 * b.active.h);
+      g.restore();
+    }
+    if (b.bg) drawArt(S.BGTree, b.x, b.y, b.bg.w, b.bg.h);
+  }
+  for (const c of data.classes) {
+    for (const a of c.ascendancies) {
+      const ab = a.bg;
+      if (!ab || (a.replaceBy && a.replaceBy === curKey) || (a.replace && a.key !== curKey)) continue;
+      if (!boxInView(ab.x, ab.y, Math.max(ab.w, ab.h), x0, y0, x1, y1)) continue;
+      g.globalAlpha = a.key === curKey ? 1 : 0.5; // PoB multiplies the others by 0.5; alpha over the dark canvas is close -- verify this
+      drawArt(S[ab.image], ab.x, ab.y, ab.w, ab.h);
+    }
+  }
+  g.globalAlpha = 1;
+  // Group backgrounds: none in tree versions 0_1..0_5, so this path is untested. -- verify this
+  for (const gr of treeArt.groups || []) {
+    const e = S[gr.image];
+    if (!e) continue;
+    const x = gr.x + (gr.offsetX || 0), y = gr.y + (gr.offsetY || 0), hw = e[1], hh = e[2];
+    if (!boxInView(x, y, 2 * Math.max(hw, hh), x0, y0, x1, y1)) continue;
+    if (!gr.half) { drawArt(e, x, y, hw, hh); continue; }
+    const im = artImg(e, 2 * hw * view.scale * dpr);
+    if (!im) continue;
+    g.drawImage(im, x - hw, y - 2 * hh, 2 * hw, 2 * hh); // top half, then mirrored below (DrawAsset isHalf)
+    g.save();
+    g.translate(0, 2 * y);
+    g.scale(1, -1);
+    g.drawImage(im, x - hw, y - 2 * hh, 2 * hw, 2 * hh);
+    g.restore();
+  }
+}
+
+// Mastery-style art under groups and notables (PoB draw layer 15, below the connectors).
+function drawEffects(x0, y0, x1, y1, powerOn) {
+  g.globalAlpha = 0.15;
+  for (const d of treeArt.decor || []) {
+    if (!d.a || !boxInView(d.x, d.y, d.w, x0, y0, x1, y1)) continue;
+    if (d.unlockConstraint && !d.unlockConstraint.every((id) => allocSet.has(id))) continue;
+    drawArt(d.a, d.x, d.y, d.w, d.w);
+  }
+  if (!powerOn) { // PoB hides these while the heat map is on
+    for (const lit of [false, true]) {
+      g.globalAlpha = lit ? 1 : 0.15;
+      for (const n of fxNodes) {
+        if (!n.aFx || n.hidden || (allocSet.has(n.id) || pathNodes.has(n.id)) !== lit) continue;
+        const r = n.ts[2] || 0;
+        if (r && boxInView(n.x, n.y, r, x0, y0, x1, y1)) drawArt(n.aFx, n.x, n.y, r, r);
+      }
+    }
+  }
+  g.globalAlpha = 1;
+}
+
+// Node icons and frames (PassiveTreeView.lua:917-1170). Heat-map nodes (heat: level -> nodes) get a coloured disc
+// instead of the icon.
+function drawNodeArt(list, heat, px, minR) {
+  const curAsc = tree ? tree.ascendancyName : null;
+  const fb = artFallback;
+  for (const k in fb) fb[k].length = 0;
+  const inHeat = new Set();
+  for (const ns of heat.values()) for (const n of ns) inHeat.add(n);
+  for (const other of [true, false]) {
+    g.globalAlpha = other ? 0.55 : 1; // nodes of other ascendancies are faded, as in the vector view (PoB doesn't) -- verify this
+    const dim = [], sockDim = [];
+    for (const n of list) {
+      if ((!!(n.asc && n.asc !== curAsc)) !== other || !n.aOv && !n.aIcon) continue;
+      const t = n.type;
+      if (t === 'ClassStart' || t === 'AscendClassStart' || t === 'Socket' || n.jsock) continue;
+      const w = n.ts[0];
+      const e = n.aIconOv || n.aIcon;
+      if (!w || !e || inHeat.has(n)) continue;
+      // Unallocated icons are halfGray in PoB: opaque ones get a 50% black square on top, others are faded.
+      const fade = !allocSet.has(n.id) && !e[3];
+      if (fade) g.globalAlpha *= 0.5;
+      const drawn = drawArt(e, n.x, n.y, w, w);
+      if (fade) g.globalAlpha = other ? 0.55 : 1;
+      else if (drawn && !allocSet.has(n.id)) dim.push(n);
+    }
+    if (dim.length) {
+      g.beginPath();
+      for (const n of dim) g.rect(n.x - n.ts[0], n.y - n.ts[0], 2 * n.ts[0], 2 * n.ts[0]);
+      g.fillStyle = HALF_GRAY;
+      g.fill();
+    }
+    for (const n of list) {
+      if ((!!(n.asc && n.asc !== curAsc)) !== other || !n.aOv || inHeat.has(n)) continue;
+      const t = n.type;
+      if (t === 'ClassStart') continue;
+      const alloc = allocSet.has(n.id);
+      const state = alloc || n === hover ? 'alloc' : pathNodes.has(n.id) ? 'path' : 'unalloc';
+      const e = n.aOv[state];
+      // Sockets draw the frame as their base at the icon size; the ascendancy start uses the overlay size.
+      const r = isSocketArt(n) ? n.ts[0] : n.ts[1];
+      // halfGray when unallocated (PoB exempts only type Socket): the transparent ascendancy start is faded; the
+      // opaque socket art of containJewelSocket notables gets a 50% black disc on top. -- verify this
+      if (t === 'AscendClassStart' && !alloc) g.globalAlpha *= 0.5;
+      const drawn = !!(e && r) && drawArt(e, n.x, n.y, r, r);
+      g.globalAlpha = other ? 0.55 : 1;
+      if (drawn && n.jsock && t !== 'Socket' && !alloc) sockDim.push(n);
+      if (!drawn) { // frame not loaded (yet) or missing: draw the vector node instead
+        const m = alloc ? modeOf.get(n.id) : 0;
+        fb[t === 'AscendClassStart' ? 'ring' : alloc ? (m === 1 ? 'ws1' : m === 2 ? 'ws2' : 'alloc') : other ? 'other' : 'unalloc'].push(n);
+      }
+    }
+    if (sockDim.length) {
+      g.beginPath();
+      for (const n of sockDim) { g.moveTo(n.x + n.ts[0], n.y); g.arc(n.x, n.y, n.ts[0], 0, Math.PI * 2); }
+      g.fillStyle = HALF_GRAY;
+      g.fill();
+    }
+  }
+  g.globalAlpha = 1;
+  // Socket frames are opaque: under the disc, with a smaller disc, so the heat colour stays visible.
+  for (const ns of heat.values()) for (const n of ns) if (isSocketArt(n)) drawHeatFrame(n, n.ts[0]);
+  for (const [level, ns] of heat) {
+    g.beginPath();
+    for (const n of ns) {
+      const r = isSocketArt(n) ? 0.6 * n.ts[0] : n.ts[0];
+      g.moveTo(n.x + r, n.y);
+      g.arc(n.x, n.y, r, 0, Math.PI * 2);
+    }
+    g.fillStyle = heatColor(level, 0);
+    g.fill();
+  }
+  // Other frames for heat-map nodes go on top of their discs.
+  for (const ns of heat.values()) for (const n of ns) if (!isSocketArt(n)) drawHeatFrame(n, n.ts[1]);
+  drawVectorNodes(fb, EMPTY_MAP, px, minR);
+}
+
+function isSocketArt(n) { return n.type === 'Socket' || !!n.jsock; }
+
+function drawHeatFrame(n, r) {
+  const e = n.aOv && n.aOv[n === hover ? 'alloc' : pathNodes.has(n.id) ? 'path' : 'unalloc'];
+  if (e && r) drawArt(e, n.x, n.y, r, r);
 }
 
 function cellKey(cx, cy) { return cx * 100003 + cy; }
@@ -319,6 +582,13 @@ function draw() {
   const hw = W / 2 * px + 200, hh = H / 2 * px + 200;
   const x0 = view.x - hw, x1 = view.x + hw, y0 = view.y - hh, y1 = view.y + hh;
   const curAsc = tree ? tree.ascendancyName : null;
+  const powerOn = powerStat !== 'off' && power.results.size > 0;
+  const ready = artReady();
+  artMode = ready && view.scale >= ART_MIN_SCALE;
+  if (ready) {
+    drawBackgrounds(x0, y0, x1, y1);
+    if (view.scale >= FX_MIN_SCALE) drawEffects(x0, y0, x1, y1, powerOn);
+  }
 
   // Edges, batched into one path per colour.
   const buckets = { dim: [], other: [], gold: [], ws1: [], ws2: [] };
@@ -343,7 +613,6 @@ function draw() {
   const minR = 1.3 * px;
   const styles = { other: [], unalloc: [], alloc: [], ws1: [], ws2: [], ring: [] };
   const heat = new Map(); // heat level (-HEAT_LEVELS..HEAT_LEVELS, never 0) -> nodes
-  const powerOn = powerStat !== 'off' && power.results.size > 0;
   const visible = [];
   for (const n of nodes) {
     if (n.hidden || n.x < x0 || n.x > x1 || n.y < y0 || n.y > y1) continue;
@@ -363,25 +632,13 @@ function draw() {
     }
     styles[st].push(n);
   }
-  const nlw = Math.max(3, 1 * px);
-  fillNodes(styles.other, FILL_OTHER_ASC, STROKE_OTHER_ASC, nlw, minR);
-  fillNodes(styles.unalloc, FILL_UNALLOC, STROKE_UNALLOC, nlw, minR);
-  for (const [level, list] of heat) fillNodes(list, heatColor(level, 0), heatColor(level, 1), nlw, minR);
-  fillNodes(styles.alloc, GOLD, '#f3dfa8', nlw, minR);
-  fillNodes(styles.ws1, WS_COLOR[1], '#ffb0b0', nlw, minR);
-  fillNodes(styles.ws2, WS_COLOR[2], '#b0ffc8', nlw, minR);
-  // Class / ascendancy start nodes: hollow rings, gold when they are the current start.
-  for (const alloc of [false, true]) {
-    g.beginPath();
-    for (const n of styles.ring) {
-      if (allocSet.has(n.id) !== alloc) continue;
-      const r = Math.max(n.r, 3 * px);
-      g.moveTo(n.x + r, n.y);
-      g.arc(n.x, n.y, r, 0, Math.PI * 2);
-    }
-    g.lineWidth = Math.max(8, 2 * px);
-    g.strokeStyle = alloc ? GOLD : '#4a4650';
-    g.stroke();
+  if (artMode) {
+    drawNodeArt(visible, heat, px, minR);
+    // Weapon-set allocations: coloured rings (the edges are coloured too).
+    ringNodes(styles.ws1, WS_COLOR[1], 1.5 * px, Math.max(6, 2 * px));
+    ringNodes(styles.ws2, WS_COLOR[2], 1.5 * px, Math.max(6, 2 * px));
+  } else {
+    drawVectorNodes(styles, heat, px, minR);
   }
 
   // Overlays: search matches, hover path, hovered node, change pulses.
@@ -419,6 +676,29 @@ function draw() {
   }
 
   drawLabels(visible);
+}
+
+function drawVectorNodes(styles, heat, px, minR) {
+  const nlw = Math.max(3, 1 * px);
+  fillNodes(styles.other, FILL_OTHER_ASC, STROKE_OTHER_ASC, nlw, minR);
+  fillNodes(styles.unalloc, FILL_UNALLOC, STROKE_UNALLOC, nlw, minR);
+  for (const [level, list] of heat) fillNodes(list, heatColor(level, 0), heatColor(level, 1), nlw, minR);
+  fillNodes(styles.alloc, GOLD, '#f3dfa8', nlw, minR);
+  fillNodes(styles.ws1, WS_COLOR[1], '#ffb0b0', nlw, minR);
+  fillNodes(styles.ws2, WS_COLOR[2], '#b0ffc8', nlw, minR);
+  // Class / ascendancy start nodes: hollow rings, gold when they are the current start.
+  for (const alloc of [false, true]) {
+    g.beginPath();
+    for (const n of styles.ring) {
+      if (allocSet.has(n.id) !== alloc) continue;
+      const r = Math.max(n.r, 3 * px);
+      g.moveTo(n.x + r, n.y);
+      g.arc(n.x, n.y, r, 0, Math.PI * 2);
+    }
+    g.lineWidth = Math.max(8, 2 * px);
+    g.strokeStyle = alloc ? GOLD : '#4a4650';
+    g.stroke();
+  }
 }
 
 function edgePath(list) {
@@ -466,7 +746,7 @@ function ringNodes(list, color, gap, width) {
   if (!list.length) return;
   g.beginPath();
   for (const n of list) {
-    const r = Math.max(n.r, 1.3 / view.scale) + gap;
+    const r = Math.max(artMode ? n.ar : n.r, 1.3 / view.scale) + gap;
     g.moveTo(n.x + r, n.y);
     g.arc(n.x, n.y, r, 0, Math.PI * 2);
   }
@@ -490,7 +770,7 @@ function drawLabels(visible) {
     if (!(n.type === 'Keystone' || (showNotables && n.type === 'Notable'))) continue;
     if (++count > 400) break;
     const sx = (n.x - view.x) * view.scale + W / 2;
-    const sy = (n.y - view.y) * view.scale + H / 2 + n.r * view.scale + 3;
+    const sy = (n.y - view.y) * view.scale + H / 2 + (artMode ? n.ar : n.r) * view.scale + 3;
     const text = nodeText(n).dn;
     g.strokeText(text, sx, sy);
     g.fillStyle = allocSet.has(n.id) ? '#f0d898' : n.type === 'Keystone' ? '#c9c2b4' : '#9a958c';

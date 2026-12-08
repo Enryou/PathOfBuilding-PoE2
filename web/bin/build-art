@@ -1,0 +1,372 @@
+#!/usr/bin/env -S python3 -I
+# build-art: convert Path of Building's local passive tree art (src/TreeData/<version>/) into WebP files the
+# browser can load, in web/.cache/art/<version>/ (gitignored), plus a manifest.json that maps PoB's sprite names
+# to those files.
+#
+# The art is (c) Grinding Gear Games. This script only converts the copy that ships with PoB on this machine;
+# the output must not be committed or redistributed.
+#
+# Usage: web/bin/build-art [--version 0_5 ...] [--all] [--max-size 2048] [--force]
+# Needs: python3 with Pillow (WebP support), the zstd CLI, luajit (to read tree.lua).
+# The shebang relies on 'env -S' (GNU coreutils 8.30+; BSD/macOS env per its man page -- verify this);
+# elsewhere run: python3 -I web/bin/build-art
+"""Convert PoB passive tree art (DDS texture arrays + PNG) into a WebP cache for PoBrowser2."""
+
+import argparse
+import hashlib
+import json
+import os
+import re
+import shutil
+import struct
+import subprocess
+import sys
+import time
+from pathlib import Path
+
+ROOT = Path(__file__).resolve().parents[2]
+TREE_DATA = ROOT / "src" / "TreeData"
+CACHE = ROOT / "web" / ".cache" / "art"
+RUNTIME_LUA = ROOT / "runtime" / "lua"
+
+FORMAT = 1  # manifest format; bump when the manifest shape changes
+DEFAULT_MAX_SIZE = 2048
+SMALL_SIZE = 256  # images larger than 2x this also get a small "-s" copy, drawn while zoomed out (saves browser memory)
+QUALITY = 90
+OUT_NAME = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_.-]{0,150}$")  # must stay within web/server/artpath.js's allowlist
+
+# Reads tree.lua in an empty environment (it is a plain 'return { ... }' data file) and prints the art tables as JSON.
+DUMP_LUA = r"""
+local f = assert(io.open(arg[1], "rb")); local src = f:read("*a"); f:close()
+local chunk = assert(loadstring(src, "=tree.lua"))
+setfenv(chunk, {})
+local t = chunk()
+io.write(require("dkjson").encode({ assets = t.assets or {}, ddsCoords = t.ddsCoords or {}, spriteCoords = t.spriteCoords or {} }))
+"""
+
+# DXGI formats seen in PoB's tree data, plus close relatives: format -> (bcn index, bytes per 4x4 block) or raw mode.
+BCN = {70: (1, 8), 71: (1, 8), 72: (1, 8), 73: (2, 16), 74: (2, 16), 75: (2, 16), 76: (3, 16), 77: (3, 16), 78: (3, 16),
+       97: (7, 16), 98: (7, 16), 99: (7, 16)}
+RAW = {27: "RGBA", 28: "RGBA", 29: "RGBA", 87: "BGRA", 90: "BGRA", 91: "BGRA"}
+FOURCC = {b"DXT1": (1, 8), b"DXT3": (2, 16), b"DXT5": (3, 16)}
+
+
+def die(msg, code=2):
+    print(f"build-art: {msg}", file=sys.stderr)
+    sys.exit(code)
+
+
+def check_tools():
+    try:
+        from PIL import Image, features  # noqa: F401
+    except ImportError:
+        die("Pillow is not importable by this python3 (pip install Pillow, or your distro's python-pillow). "
+            "Note: the script runs with -I, so user site-packages are not used.")
+    if not features.check("webp"):
+        die("this Pillow was built without WebP support")
+    for tool in ("zstd", "luajit"):
+        if not shutil.which(tool):
+            die(f"'{tool}' not found on PATH (needed to {'decompress the .dds.zst textures' if tool == 'zstd' else 'read tree.lua'})")
+
+
+def tree_versions():
+    out = []
+    for d in TREE_DATA.iterdir():
+        if d.is_dir() and re.fullmatch(r"\d+_\d+", d.name) and (d / "tree.lua").is_file():
+            out.append(d.name)
+    return sorted(out, key=lambda v: tuple(int(p) for p in v.split("_")))
+
+
+def load_tables(version):
+    env = dict(os.environ, LUA_PATH=f"{RUNTIME_LUA}/?.lua;{RUNTIME_LUA}/?/init.lua;;")
+    p = subprocess.run(["luajit", "-", str(TREE_DATA / version / "tree.lua")], input=DUMP_LUA.encode(),
+                       capture_output=True, env=env, cwd=ROOT)
+    if p.returncode != 0:
+        die(f"luajit could not read TreeData/{version}/tree.lua: {p.stderr.decode(errors='replace').strip()}")
+    t = json.loads(p.stdout)
+    # dkjson encodes an empty Lua table as [].
+    return {k: (t.get(k) if isinstance(t.get(k), dict) else {}) for k in ("assets", "ddsCoords", "spriteCoords")}
+
+
+def read_zst(path):
+    p = subprocess.run(["zstd", "-dcq", str(path)], capture_output=True)
+    if p.returncode != 0:
+        die(f"zstd failed on {path}: {p.stderr.decode(errors='replace').strip()}")
+    return p.stdout
+
+
+class DDS:
+    """A DDS file holding a 2D texture array (DX10 header) or a single 2D texture (legacy header)."""
+
+    def __init__(self, data, name):
+        self.name = name
+        if len(data) < 128 or data[:4] != b"DDS " or struct.unpack_from("<I", data, 4)[0] != 124:
+            raise ValueError(f"{name}: not a DDS file")
+        self.h, self.w = struct.unpack_from("<2I", data, 12)
+        self.mips = max(1, struct.unpack_from("<I", data, 28)[0])
+        fourcc = data[84:88]
+        self.array = 1
+        self.offset = 128
+        self.bcn = None
+        self.raw = None
+        if fourcc == b"DX10":
+            fmt, dim, misc, array = struct.unpack_from("<4I", data, 128)
+            self.offset = 148
+            if dim != 3 or misc & 0x4:
+                raise ValueError(f"{name}: only 2D textures / texture arrays are supported (dimension {dim}, misc {misc})")
+            self.array = max(1, array)
+            if fmt in BCN:
+                self.bcn = BCN[fmt]
+            elif fmt in RAW:
+                self.raw = RAW[fmt]
+            else:
+                raise ValueError(f"{name}: unsupported DXGI format {fmt}")
+        elif fourcc in FOURCC:
+            self.bcn = FOURCC[fourcc]
+        else:
+            raise ValueError(f"{name}: unsupported pixel format {fourcc!r}")
+        # D3D layout: every array slice stores its whole mip chain before the next slice starts.
+        self.stride = sum(self.level_size(m) for m in range(self.mips))
+        if len(data) - self.offset != self.array * self.stride:
+            raise ValueError(f"{name}: unexpected size {len(data)} for {self.array} slices of {self.stride} bytes "
+                             f"({self.w}x{self.h}, {self.mips} mips)")
+        self.data = data
+
+    def level_size(self, mip):
+        w, h = max(1, self.w >> mip), max(1, self.h >> mip)
+        if self.bcn:
+            return max(1, (w + 3) // 4) * max(1, (h + 3) // 4) * self.bcn[1]
+        return w * h * 4
+
+    def layer(self, index):
+        """Top mip of slice `index` (1-based, as in tree.lua's ddsCoords) as an RGBA image."""
+        from PIL import Image
+        if not 1 <= index <= self.array:
+            raise ValueError(f"{self.name}: layer {index} outside 1..{self.array}")
+        start = self.offset + (index - 1) * self.stride
+        buf = self.data[start:start + self.level_size(0)]
+        if self.bcn:
+            return Image.frombytes("RGBA", (self.w, self.h), buf, "bcn", self.bcn[0])
+        return Image.frombytes("RGBA", (self.w, self.h), buf, "raw", self.raw)
+
+
+def is_opaque(img):
+    return img.getchannel("A").getextrema()[0] == 255
+
+
+def save_webp(img, path, max_size):
+    from PIL import Image
+    if max(img.size) > max_size:
+        k = max_size / max(img.size)
+        size = (max(1, round(img.size[0] * k)), max(1, round(img.size[1] * k)))
+        # Resize premultiplied so transparent pixels don't bleed their colour into edges.
+        img = img.convert("RGBa").resize(size, Image.Resampling.LANCZOS).convert("RGBA")
+    tmp = path.with_name(path.name + ".tmp")
+    img.save(tmp, "WEBP", quality=QUALITY, method=4)
+    os.replace(tmp, path)
+    return img.size
+
+
+def file_hash(path):
+    return hashlib.sha256(path.read_bytes()).hexdigest()[:12]
+
+
+def safe_stem(name):
+    stem = re.sub(r"\.(dds\.zst|dds|png)$", "", name)
+    stem = re.sub(r"[^A-Za-z0-9_-]", "_", stem)
+    return stem
+
+
+def file_rank(file):
+    # The same icon name is listed under skills_*, skills-disabled_* (and a few under legion_*); PoB keeps whichever
+    # pairs() visits last. Prefer the normal skill icons; PoB darkens unallocated ones itself (halfGray).
+    return (2 if file.startswith("skills-disabled") else 1 if file.startswith("legion") else 0, file)
+
+
+def plan_version(tables):
+    """-> (sprites {name: (job_key)}, jobs {key: job}) where a job is one output image."""
+    jobs = {}
+    sprites = {}
+    choice = {}
+    for file in sorted(tables["ddsCoords"]):
+        for name, coords in tables["ddsCoords"][file].items():
+            if name in choice and file_rank(choice[name][0]) <= file_rank(file):
+                continue
+            choice[name] = (file, coords)
+    for name, (file, coords) in choice.items():
+        if isinstance(coords, (int, float)):
+            layer, rect = int(coords), None
+        elif isinstance(coords, list) and len(coords) == 5:
+            x, y, w, h, layer = (int(c) for c in coords)
+            rect = (x, y, w, h)
+        else:
+            die(f"unexpected ddsCoords entry for {name!r} in {file}: {coords!r}")
+        out = f"{safe_stem(file)}-{layer}" + (f"-{rect[0]}_{rect[1]}_{rect[2]}_{rect[3]}" if rect else "") + ".webp"
+        jobs.setdefault(out, {"kind": "dds", "src": file, "layer": layer, "rect": rect})
+        sprites[name] = out
+    for file in sorted(tables["spriteCoords"]):  # PNG sprite sheets: {name: {x, y, w, h}}; none in 0_1..0_5 -- verify this
+        for name, c in tables["spriteCoords"][file].items():
+            if name in sprites:
+                continue
+            rect = (int(c["x"]), int(c["y"]), int(c["w"]), int(c["h"]))
+            out = f"{safe_stem(file)}-{rect[0]}_{rect[1]}_{rect[2]}_{rect[3]}.webp"
+            jobs.setdefault(out, {"kind": "png", "src": file, "rect": rect})
+            sprites[name] = out
+    assets = {}
+    for name, files in tables["assets"].items():
+        file = files[0] if isinstance(files, list) and files else None
+        if not isinstance(file, str):
+            continue
+        out = f"asset-{safe_stem(file)}.webp"
+        jobs.setdefault(out, {"kind": "png", "src": file, "rect": None})
+        assets[name] = out
+    for out in jobs:
+        if not OUT_NAME.fullmatch(out) or ".." in out:
+            die(f"generated an unsafe output name: {out!r}")
+    return sprites, assets, jobs
+
+
+def build_version(version, max_size, force):
+    t0 = time.time()
+    src_dir = TREE_DATA / version
+    out_dir = CACHE / version
+    out_dir.mkdir(parents=True, exist_ok=True)
+    manifest_path = out_dir / "manifest.json"
+    try:
+        old = json.loads(manifest_path.read_text())
+    except (OSError, ValueError):
+        old = {}
+    options = {"maxSize": max_size, "smallSize": SMALL_SIZE, "quality": QUALITY}
+    old_files = old.get("files", {}) if old.get("format") == FORMAT and old.get("options") == options and not force else {}
+
+    tables = load_tables(version)
+    sprites, assets, jobs = plan_version(tables)
+
+    # A job is up to date if its output exists, is newer than its source, and the old manifest describes it.
+    files = {}
+    todo = {}
+    missing_src = set()
+    for out, job in jobs.items():
+        src = src_dir / job["src"]
+        if not src.is_file():
+            missing_src.add(job["src"])
+            continue
+        dst = out_dir / out
+        rec = old_files.get(out)
+        if rec and dst.is_file() and dst.stat().st_mtime_ns >= src.stat().st_mtime_ns \
+                and (not rec.get("small") or (out_dir / rec["small"]).is_file()):
+            files[out] = rec
+        else:
+            todo.setdefault(job["src"], []).append(out)
+
+    from PIL import Image
+    built = 0
+    for src_name in sorted(todo):
+        src = src_dir / src_name
+        if src_name.endswith(".dds.zst") or src_name.endswith(".dds"):
+            raw = read_zst(src) if src_name.endswith(".zst") else src.read_bytes()
+            try:
+                dds = DDS(raw, src_name)
+            except ValueError as e:
+                die(str(e))
+            sheet = None
+        else:
+            dds = None
+            sheet = Image.open(src).convert("RGBA")
+        for out in todo[src_name]:
+            job = jobs[out]
+            try:
+                img = dds.layer(job["layer"]) if dds else sheet
+            except ValueError as e:
+                die(str(e))
+            rect = job["rect"]
+            if rect:
+                x, y, w, h = rect
+                if w <= 0 or h <= 0 or x < 0 or y < 0 or x + w > img.size[0] or y + h > img.size[1]:
+                    die(f"{src_name}: rect {rect} outside the {img.size[0]}x{img.size[1]} image")
+                img = img.crop((x, y, x + w, y + h))
+            src_w, src_h = img.size
+            opaque = is_opaque(img)
+            w, h = save_webp(img, out_dir / out, max_size)
+            rec = {"srcW": src_w, "srcH": src_h, "w": w, "h": h, "opaque": opaque, "hash": file_hash(out_dir / out)}
+            if max(src_w, src_h) > 2 * SMALL_SIZE:
+                small = out[:-len(".webp")] + "-s.webp"
+                save_webp(img, out_dir / small, SMALL_SIZE)
+                rec["small"] = small
+                rec["hash"] += file_hash(out_dir / small)
+            files[out] = rec
+            built += 1
+
+    # name -> [file, PoB asset width, PoB asset height, opaque, small file or ""]. Width/height are PoB's
+    # asset.width/height (applyDDSCoords: the rect for table entries, the whole layer otherwise), before downscaling.
+    def entry(out):
+        rec = files[out]
+        return [out, rec["srcW"], rec["srcH"], 1 if rec["opaque"] else 0, rec.get("small", "")]
+
+    manifest = {
+        "format": FORMAT,
+        "version": version,
+        "generator": "web/bin/build-art",
+        "notice": "Game art (c) Grinding Gear Games, converted locally from Path of Building's files. Do not redistribute.",
+        "options": options,
+        "sprites": {n: entry(o) for n, o in sorted(sprites.items()) if o in files},
+        "assets": {n: entry(o) for n, o in sorted(assets.items()) if o in files},
+        "files": {o: files[o] for o in sorted(files)},
+    }
+    stamp_src = json.dumps([manifest["sprites"], manifest["assets"], manifest["files"], options], sort_keys=True)
+    manifest["stamp"] = hashlib.sha256(stamp_src.encode()).hexdigest()[:16]
+    text = json.dumps(manifest, indent=1, sort_keys=True) + "\n"
+    if not manifest_path.is_file() or manifest_path.read_text() != text:
+        tmp = manifest_path.with_name("manifest.json.tmp")
+        tmp.write_text(text)
+        os.replace(tmp, manifest_path)
+
+    keep = set(files) | {rec["small"] for rec in files.values() if rec.get("small")}
+    pruned = 0
+    for p in out_dir.iterdir():
+        if p.name != "manifest.json" and p.is_file() and p.name not in keep and re.search(r"\.(webp|png|tmp)$", p.name):
+            p.unlink()
+            pruned += 1
+
+    size = sum((out_dir / o).stat().st_size for o in keep)
+    print(f"{version}: {len(manifest['sprites'])} sprites, {len(manifest['assets'])} assets, {len(files)} files "
+          f"({size / 1e6:.1f} MB); built {built}, up to date {len(files) - built}, pruned {pruned} "
+          f"in {time.time() - t0:.1f} s -> {out_dir.relative_to(ROOT)}")
+    if missing_src:
+        print(f"{version}: warning: {len(missing_src)} source files listed in tree.lua are missing: "
+              + ", ".join(sorted(missing_src)[:5]) + (" ..." if len(missing_src) > 5 else ""), file=sys.stderr)
+    return not missing_src
+
+
+def main():
+    ap = argparse.ArgumentParser(description="Convert PoB's local passive tree art into web/.cache/art/<version>/.")
+    ap.add_argument("--version", action="append", metavar="X_Y",
+                    help="tree version (directory in src/TreeData), repeatable; default: the latest one")
+    ap.add_argument("--all", action="store_true", help="convert every tree version")
+    ap.add_argument("--max-size", type=int, default=DEFAULT_MAX_SIZE,
+                    help=f"downscale images larger than this many pixels on a side (default {DEFAULT_MAX_SIZE})")
+    ap.add_argument("--force", action="store_true", help="rebuild every image even if it is up to date")
+    args = ap.parse_args()
+    if args.max_size < 16:
+        die("--max-size must be at least 16")
+    check_tools()
+    available = tree_versions()
+    if not available:
+        die(f"no tree versions found in {TREE_DATA}")
+    if args.all:
+        versions = available
+    elif args.version:
+        bad = [v for v in args.version if v not in available]
+        if bad:
+            die(f"unknown tree version(s) {', '.join(bad)}; available: {', '.join(available)}")
+        versions = list(dict.fromkeys(args.version))
+    else:
+        versions = [available[-1]]
+    ok = True
+    for v in versions:
+        ok = build_version(v, args.max_size, args.force) and ok
+    sys.exit(0 if ok else 1)
+
+
+if __name__ == "__main__":
+    main()

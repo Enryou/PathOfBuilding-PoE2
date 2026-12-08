@@ -320,13 +320,15 @@ function slotCard(s) {
     h('button', { text: 'Edit', title: 'Edit item text', onclick: () => openEditor(it) }),
     h('button', { text: 'Unequip', onclick: () => act('unequip', { slot: s.slot }) }),
     h('button', { text: 'Delete', title: 'Remove the item from the build', onclick: () => act('deleteItem', { id: it.id }) })));
-  card.append(h('div', { class: `items-name rarity-${it.rarity}`, text: it.title || it.name }));
-  if (it.title) card.append(h('div', { class: 'muted items-base', text: it.baseName }));
+  // Header and separator art per rarity come from PoB's src/Assets (items.css).
+  card.append(h('div', { class: `items-header hdr-${it.rarity}` },
+    h('div', { class: `items-name rarity-${it.rarity}`, text: it.title || it.name }),
+    it.title ? h('div', { class: 'muted items-base', text: it.baseName }) : null));
   if (open) {
     card.append(impactBox(ui.impactCache, `${s.slot}|${it.id}|${it.name}`, lastState.rev, () => api('removalImpact', { slot: s.slot }),
       ui.impactMore.has(s.slot), () => toggle(ui.impactMore)));
   }
-  if (it.lines.length) card.append(h('div', { class: 'items-mods' }, it.lines.map(modLineEl)));
+  if (it.lines.length) card.append(h('div', { class: `items-sep sep-${it.rarity}` }), h('div', { class: 'items-mods' }, it.lines.map(modLineEl)));
   return card;
 }
 

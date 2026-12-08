@@ -11,6 +11,26 @@
 .items-slot-btns button { padding: 0 5px; font-size: 11px; }
 .items-name { font-weight: 600; overflow-wrap: anywhere; }
 .items-base { font-size: 12px; }
+/* Item header and separator art: PoB's own images (src/Assets, (c) Grinding Gear Games), served locally at /art/pob/.
+   Left/right caps over a repeated middle, scaled to the header height like PoB's Tooltip headerConfigs. Without the
+   images (older server) the plain dark background keeps the text readable. Paddings/heights not checked in a
+   browser yet. -- verify this */
+.items-header { margin-top: 3px; padding: 5px 30px; min-height: 36px; display: flex; flex-direction: column; justify-content: center;
+  text-align: center; background-color: #121214; background-repeat: no-repeat, no-repeat, repeat-x;
+  background-position: left center, right center, left center; background-size: auto 100%; text-shadow: 0 1px 2px #000, 0 0 4px #000; }
+.items-header .items-base { color: #c9c4ba; }
+.items-header.hdr-RARE, .items-header.hdr-UNIQUE, .items-header.hdr-RELIC { min-height: 50px; padding: 6px 38px; }
+.hdr-NORMAL { background-image: url('/art/pob/itemsheaderwhiteleft.png'), url('/art/pob/itemsheaderwhiteright.png'), url('/art/pob/itemsheaderwhitemiddle.png'); }
+.hdr-MAGIC { background-image: url('/art/pob/itemsheadermagicleft.png'), url('/art/pob/itemsheadermagicright.png'), url('/art/pob/itemsheadermagicmiddle.png'); }
+.hdr-RARE { background-image: url('/art/pob/itemsheaderrareleft.png'), url('/art/pob/itemsheaderrareright.png'), url('/art/pob/itemsheaderraremiddle.png'); }
+.hdr-UNIQUE { background-image: url('/art/pob/itemsheaderuniqueleft.png'), url('/art/pob/itemsheaderuniqueright.png'), url('/art/pob/itemsheaderuniquemiddle.png'); }
+.hdr-RELIC { background-image: url('/art/pob/itemsheaderfoilleft.png'), url('/art/pob/itemsheaderfoilright.png'), url('/art/pob/itemsheaderfoilmiddle.png'); }
+.items-sep { height: 8px; margin: 4px 0 2px; background: center / contain no-repeat; }
+.sep-NORMAL { background-image: url('/art/pob/itemsseparatorwhite.png'); }
+.sep-MAGIC { background-image: url('/art/pob/itemsseparatormagic.png'); }
+.sep-RARE { background-image: url('/art/pob/itemsseparatorrare.png'); }
+.sep-UNIQUE { background-image: url('/art/pob/itemsseparatorunique.png'); }
+.sep-RELIC { background-image: url('/art/pob/itemsseparatorfoil.png'); }
 .items-mods { margin-top: 3px; font-size: 12px; line-height: 1.3; }
 .modline.enchant { color: #b8daf2; }
 .modline.fractured { color: #a29160; }

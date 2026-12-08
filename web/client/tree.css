@@ -9,3 +9,4 @@
 #treeTip .tree-hint { margin-top: 5px; font-size: 11px; }
 #treeToolbar .tree-power-progress { margin-left: 4px; min-width: 70px; font-size: 12px; }
 #treeTip .tree-power { margin-top: 4px; }
+#treeToolbar .tree-art-hint { font-size: 12px; color: var(--accent); }

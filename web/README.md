@@ -21,6 +21,23 @@ node web/server/server.js
 
 Open the URL it prints (`http://127.0.0.1:49190/#t=…`). The token in the URL fragment authorises the page; it is not sent in requests' URLs and is dropped from the address bar after load.
 
+### Tree art (optional)
+
+The passive tree draws PoB's own art (class and ascendancy backgrounds, node icons and frames) once it has been converted for the browser:
+
+```bash
+web/bin/build-art                  # latest tree version in src/TreeData (currently 0_5)
+web/bin/build-art --version 0_4    # the version an older build uses; repeatable, or --all
+```
+
+Requirements: `python3` with Pillow built with WebP support (Arch: `sudo pacman -S python-pillow`; the script runs Python with `-I`, so a `pip install --user` Pillow is not seen), the `zstd` CLI, and `luajit`. It reads `src/TreeData/<version>/` (the `.dds.zst` texture arrays and PNGs listed in `tree.lua`) and writes WebP files plus a `manifest.json` to `web/.cache/art/<version>/` (gitignored, about 25 MB for 0_5). Re-running it only converts what changed. Without it, or when zoomed out, the tree is drawn as vector shapes and the tree toolbar says which command to run. Item card headers use PoB's `src/Assets` images directly.
+
+## Game art and affiliation
+
+This product isn't affiliated with or endorsed by Grinding Gear Games in any way.
+
+Path of Exile game art is © Grinding Gear Games. This repository does not contain or redistribute it: `web/bin/build-art` converts the copy that ships with Path of Building on your own machine into the local, gitignored `web/.cache/`, and the server only serves it to your own browser on `127.0.0.1`. Do not commit or publish `web/.cache/`.
+
 ## Claude's CLI
 
 ```bash
@@ -44,13 +61,15 @@ web/bin/pob importCode '{"code": "https://pobb.in/<id>"}'
 - `eval` (arbitrary Lua) needs the admin token, which never reaches the page.
 - Untrusted text from builds (item names, mods) is only inserted with `textContent`; a strict CSP blocks inline scripts.
 - Imported build codes are size-capped before and after decompression.
+- Game art under `/art/` is static and served without the token (images can't send headers): `/art/tree/<version>/<file>` from `web/.cache/art/` and `/art/pob/<file>.png` from `src/Assets/`. Paths must match a strict allowlist (`<digits>_<digits>` version; file names of letters, digits, `_ - .` only, no `..`, `%`, `\` or extra `/`), and the resolved file and its realpath must stay inside that directory (`server/artpath.js`).
 - Link import makes the server's only outbound requests: GETs to `pobb.in` and `poe.ninja`, built from constants plus a strictly validated id (no client-controlled URL, no redirects followed, 10 s timeout, 2 MB cap, no cookies).
 
 ## Layout
 
 - `daemon/pobd.lua`: boots PoB headless (mirrors `src/HeadlessWrapper.lua`), command loop, snapshot-based undo, autosave to `.state/current.xml`.
 - `daemon/{stats,tree,skills,items,config,buildio,search}.lua`: commands and state per subsystem.
-- `server/server.js`: no dependencies; spawns and restarts the daemon, serves the client, auth, events.
+- `server/server.js`: no dependencies; spawns and restarts the daemon, serves the client, auth, events. `server/artpath.js`: `/art/` path validation.
+- `bin/pob`: Claude's CLI. `bin/build-art`: converts PoB's tree art into `.cache/art/`.
 - `client/`: plain ES modules, no build step.
 
 Upstream files under `src/` are never modified, so `git merge upstream/dev` stays clean.
