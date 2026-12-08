@@ -24,3 +24,5 @@
 .cfg-changed .cfg-label { color: var(--you); }
 .cfg-invalid .cfg-label { color: var(--bad); text-decoration: line-through; }
 .cfg-dim { opacity: .5; }
+.cfg-row.cfg-flash { animation: cfgFlash 1.6s ease-out; }
+@keyframes cfgFlash { from { background: rgba(200,164,90,.45); box-shadow: 0 0 0 1px var(--accent); } to { background: transparent; box-shadow: none; } }

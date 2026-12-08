@@ -384,6 +384,20 @@ local function diffList(statList, actor, base, new)
 	return res
 end
 
+-- Player (and minion, when the main skill has one) diff rows between two misc-calculator outputs.
+-- Shared with skills.lua via ctx; resolve it at call time (modules load in order).
+-- No out.Minion (e.g. the minion gem itself disabled) means the minion is gone: diff against all-zero
+-- stats (zero rather than nil so condFuncs like `v ~= o.TotalDPS` don't add duplicate DPS rows).
+local ZERO_OUTPUT = setmetatable({}, { __index = function() return 0 end })
+function ctx.statDiff(base, out)
+	local env = build.calcsTab.mainEnv
+	local minion
+	if env.player.mainSkill.minion and base.Minion then
+		minion = diffList(build.minionDisplayStats, env.minion, base.Minion, out.Minion or ZERO_OUTPUT)
+	end
+	return diffList(build.displayStats, env.player, base, out), minion
+end
+
 ctx.register("compareItem", function(args)
 	local it = build.itemsTab
 	it:UpdateSockets()
@@ -396,19 +410,31 @@ ctx.register("compareItem", function(args)
 		if not slots[1] then error(("No usable slot for %s (%s)"):format(nameOf(item), tostring(item.type)), 0) end
 	end
 	local calcFunc, calcBase = build.calcsTab:GetMiscCalculator()
-	local env = build.calcsTab.mainEnv
 	local compares = {}
 	for _, slot in ipairs(slots) do
 		local out = calcFunc({ repSlotName = slot.slotName, repItem = item })
 		local old = it.items[slot.selItemId]
-		local c = { slot = slot.slotName, label = slot.label, replacing = old and old.name,
-			diffs = diffList(build.displayStats, env.player, calcBase, out) }
-		if env.player.mainSkill.minion and calcBase.Minion and out.Minion then
-			c.minion = diffList(build.minionDisplayStats, env.minion, calcBase.Minion, out.Minion)
-		end
+		local c = { slot = slot.slotName, label = slot.label, replacing = old and old.name }
+		c.diffs, c.minion = ctx.statDiff(calcBase, out)
 		compares[#compares + 1] = c
 	end
 	return { item = { name = item.name, rarity = item.rarity, type = item.type }, compares = compares }
+end)
+
+-- What the build loses if the item in `slot` is removed (repItem = nil empties the slot in the calc).
+-- Differs from a real unequip in two cases: unequip's PopulateSlots also drops items that become invalid
+-- (removing a bow drops its quiver), and granted-skill groups (a weapon's Default Attack) are only
+-- added/removed by a MAIN recalc (CalcSetup.lua:1850-2124).
+ctx.register("removalImpact", function(args)
+	local it = build.itemsTab
+	local slot = findSlot(it, args.slot)
+	if not slot then error(("Unknown slot '%s'"):format(tostring(args.slot)), 0) end
+	local item = it.items[slot.selItemId]
+	if not item then error(slotDisplay(slot) .. " is empty", 0) end
+	local calcFunc, calcBase = build.calcsTab:GetMiscCalculator()
+	local res = { rev = ctx.rev, slot = slot.slotName, item = { id = item.id, name = nameOf(item) } }
+	res.diffs, res.minion = ctx.statDiff(calcBase, calcFunc({ repSlotName = slot.slotName }))
+	return res
 end)
 
 ctx.register("searchUniques", function(args)

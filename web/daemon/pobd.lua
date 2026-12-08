@@ -57,18 +57,19 @@ function Deflate(data)
 	if rc ~= 0 then return nil, "zlib compress error " .. rc end
 	return ffi.string(buf, len[0])
 end
-function Inflate(data)
+function Inflate(data, maxLen) -- maxLen: untrusted codes could be decompression bombs
+	maxLen = maxLen or 64 * 1024 * 1024
 	if #data > 4 * 1024 * 1024 then return nil, "compressed data too large" end
-	local cap = math.max(#data * 8, 4096)
-	while cap <= 64 * 1024 * 1024 do -- cap: untrusted codes could be decompression bombs
+	local cap = math.min(math.max(#data * 8, 4096), maxLen)
+	while true do
 		local len = ffi.new("unsigned long[1]", cap)
 		local buf = ffi.new("uint8_t[?]", cap)
 		local rc = zlib.uncompress(buf, len, data, #data)
 		if rc == 0 then return ffi.string(buf, len[0]) end
 		if rc ~= -5 then return nil, "zlib uncompress error " .. rc end -- -5 = Z_BUF_ERROR, grow
-		cap = cap * 4
+		if cap >= maxLen then return nil, string.format("inflated data larger than %d MB", maxLen / 1048576) end
+		cap = math.min(cap * 4, maxLen)
 	end
-	return nil, "inflated data too large"
 end
 
 __callbackTable__ = {}
@@ -140,6 +141,33 @@ local ctx = {
 	stateDir = stateDir,
 	frame = frame,
 }
+
+-- rev restarts at 0 in every daemon process, so clients also need to know which process they talk to.
+local function makeBootId()
+	local h = io.open("/dev/urandom", "rb")
+	local bytes = h and h:read(8)
+	if h then h:close() end
+	if bytes and #bytes == 8 then
+		return (bytes:gsub(".", function(c) return string.format("%02x", c:byte()) end))
+	end
+	math.randomseed(os.time() + math.floor(os.clock() * 1e6))
+	return string.format("%x-%x", os.time(), math.random(0, 0x7fffffff))
+end
+ctx.bootId = makeBootId()
+
+-- Trim surrounding whitespace in linear time. s:match("^%s*(.-)%s*$") backtracks over every inner
+-- whitespace run (quadratic: minutes for a 1 MB string of spaces between two letters).
+function ctx.trim(s)
+	local i = s:find("%S")
+	if not i then return "" end
+	local j = #s
+	while true do
+		local b = s:byte(j)
+		if b ~= 32 and (b < 9 or b > 13) then break end -- %s: space, \t \n \v \f \r
+		j = j - 1
+	end
+	return s:sub(i, j)
+end
 
 -- Register a command. opts.mutates = true wraps it in snapshot/recalc/delta/undo handling.
 -- A mutating handler returns (result, summaryString). Returning (nil, false) means "nothing changed".
@@ -279,7 +307,7 @@ ctx.register("undo", function()
 end, { mutates = true })
 
 ctx.register("state", function()
-	local st = { rev = ctx.rev, canUndo = #ctx.undo > 0 }
+	local st = { rev = ctx.rev, bootId = ctx.bootId, canUndo = #ctx.undo > 0 }
 	for _, p in ipairs(ctx.stateProviders) do
 		local ok, v = pcall(p.fn)
 		if ok then st[p.name] = v else st[p.name .. "Error"] = tostring(v) end
@@ -341,7 +369,7 @@ ctx.register("evalMut", function(args)
 end, { mutates = true })
 
 ---------------------------------------------------------------- subsystem modules
-for _, mod in ipairs({ "stats", "tree", "skills", "items", "config", "buildio" }) do
+for _, mod in ipairs({ "stats", "tree", "skills", "items", "config", "buildio", "search" }) do
 	local path = daemonDir .. "/" .. mod .. ".lua"
 	if readFile(path) then
 		local chunk = assert(loadfile(path))
@@ -360,7 +388,7 @@ if stateDir then
 end
 if not restored then newBuild() end
 
-emit({ type = "ready", bootMs = math.floor((os.clock() - bootStart) * 1000), rev = ctx.rev, restored = restored })
+emit({ type = "ready", bootMs = math.floor((os.clock() - bootStart) * 1000), rev = ctx.rev, bootId = ctx.bootId, restored = restored })
 
 for line in io.stdin:lines() do
 	local okDecode, msg = pcall(dkjson.decode, line)

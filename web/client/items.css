@@ -30,6 +30,13 @@
 .items-cmp-slot td { padding: 2px 4px; font-size: 12px; }
 .items-cmp-slot td.num { text-align: right; white-space: nowrap; }
 .items-editor { border-color: var(--accent); }
+/* "if removed" impact box; also used by the skills tab (skills.js imports impactBox) */
+.impact { margin: 3px 0; padding: 3px 6px; border-left: 2px solid var(--border); background: var(--bg); font-size: 12px; line-height: 1.35; }
+.impact-head { color: var(--muted); font-size: 11px; }
+.impact-num { font-variant-numeric: tabular-nums; }
+.impact-more { padding: 0 5px; font-size: 11px; margin-top: 2px; }
+.items-flash { animation: itemsFlash 1.5s ease-out; }
+@keyframes itemsFlash { from { box-shadow: 0 0 0 2px var(--accent); background: var(--panel2); } to { box-shadow: 0 0 0 2px transparent; } }
 @media (max-width: 1000px) {
   #tab-items { overflow: auto; }
   .items-layout { grid-template-columns: 1fr; grid-template-rows: none; }

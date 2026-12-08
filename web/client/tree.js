@@ -1,4 +1,5 @@
-// Passive tree panel: canvas renderer, pan/zoom, hover previews, allocate/refund on click, search, change pulses.
+// Passive tree panel: canvas renderer, pan/zoom, hover previews, allocate/refund on click, search, change pulses,
+// node power heat map, and 'pob:focused' {kind:'node'} focus requests.
 import { h, api, toast, colorText, fmtNum } from './app.js';
 
 const GOLD = '#c8a45a';
@@ -21,6 +22,13 @@ const PREVIEW_DELAY = 120;
 const MAX_SCALE = 2;
 const ATTRS = [[1, 'Str'], [2, 'Dex'], [3, 'Int']];
 const WEAPON_SETS = [[0, 'Main'], [1, 'WS1'], [2, 'WS2']];
+const POWER_STATS = [['off', 'Off'], ['dps', 'DPS'], ['life', 'Life'], ['es', 'ES'], ['ehp', 'EHP']];
+const POWER_BUDGET_MS = 150;
+const HEAT_LEVELS = 8;
+const TOP_COLOR = '#ffcf4a';
+const TOP_COUNT = 10;
+const FOCUS_COLOR = '#ffffff';
+const FOCUS_MS = 2000;
 
 let canvas, g, wrap, tip, searchInput, searchCount;
 let W = 0, H = 0, dpr = 1;
@@ -30,7 +38,9 @@ let nodes = [], byId = new Map(), edges = [], edgeByPair = new Map(), grid = new
 let maxHit = 60;
 
 let tree = null; // state.tree
-let rev = -1;
+let rev = -1; // state.rev (daemon revision; resets to 0 when the daemon restarts)
+let boot = null; // state.bootId ?? '' of the last state; null before the first one
+function stateKey() { return `${boot}:${rev}`; } // identifies one build state across daemon restarts
 let allocSet = new Set();
 let modeOf = new Map();
 let overrides = {};
@@ -43,7 +53,7 @@ let pointer = { x: 0, y: 0, down: false, startX: 0, startY: 0, dragging: false }
 let busy = false;
 let preview = null; // previewNode result for the hovered node, or null
 let previewTimer = 0;
-const previewCache = new Map();
+let previewCache = new Map(); // replaced (not cleared) on restart so in-flight replies land in the old Map
 let pathNodes = new Set();
 let pathEdges = [];
 let pathRefund = false;
@@ -55,6 +65,15 @@ let attrChoice = 1;
 let weaponSet = 0;
 const attrButtons = [];
 const wsButtons = [];
+
+// Node power: results of the chunked nodePower command, accumulated for one (stat, attr) key and daemon revision.
+let powerStat = 'off';
+const powerButtons = [];
+let powerProgress;
+const power = { gen: 0, running: false, key: null, rev: null, startRev: null, cursor: 0, done: false, error: null,
+  computed: 0, total: 0, label: '', max: 0, min: 0, results: new Map(), top: new Set() };
+let focusPulse = null; // { id, until }
+let pendingFocus = null; // node id requested before treeData loaded
 
 // ---------------------------------------------------------------- init
 export function initTree() {
@@ -77,6 +96,8 @@ export function initTree() {
   canvas.addEventListener('wheel', onWheel, { passive: false });
 
   new ResizeObserver(resize).observe(wrap);
+  document.addEventListener('visibilitychange', kickPower);
+  window.addEventListener('pob:focused', onFocused);
   resize();
 }
 
@@ -89,17 +110,28 @@ function addToolbarControls() {
       buttons.push(b);
       return b;
     }));
-  const attrSeg = seg('Attr', ATTRS, attrButtons, (v) => { attrChoice = v; invalidateHoverPreview(); });
+  const attrSeg = seg('Attr', ATTRS, attrButtons, (v) => { attrChoice = v; invalidateHoverPreview(); kickPower(); });
   attrSeg.title = 'Attribute chosen for attribute nodes you allocate (including ones on the path)';
   const wsSeg = seg('Set', WEAPON_SETS, wsButtons, (v) => { weaponSet = v; });
   wsSeg.title = 'Allocate into the main tree or a weapon set';
-  document.getElementById('treeFit').after(attrSeg, wsSeg);
+  const powerSeg = seg('Power', POWER_STATS, powerButtons, (v) => {
+    powerStat = v;
+    if (v === 'off') resetPower();
+    kickPower();
+    if (hover) showTip();
+    requestDraw();
+  });
+  powerSeg.title = 'Heat map: change in the stat from allocating each node (refund cost for allocated nodes, in the tooltip)';
+  powerProgress = h('span', { class: 'muted tree-power-progress' });
+  powerSeg.append(powerProgress);
+  document.getElementById('treeFit').after(attrSeg, wsSeg, powerSeg);
   syncToolbar();
 }
 
 function syncToolbar() {
   for (const b of attrButtons) b.classList.toggle('active', Number(b.dataset.value) === attrChoice);
   for (const b of wsButtons) b.classList.toggle('active', Number(b.dataset.value) === weaponSet);
+  for (const b of powerButtons) b.classList.toggle('active', b.dataset.value === powerStat);
 }
 
 function resize() {
@@ -111,6 +143,7 @@ function resize() {
   canvas.height = Math.round(H * dpr);
   maybeInitialFit();
   draw();
+  kickPower(); // resumes the power chain when the tab is shown again
 }
 
 // ---------------------------------------------------------------- state
@@ -119,15 +152,24 @@ export function renderTree(state) {
   const t = state.tree;
   if (!data || data.version !== t.version) loadData(t.version);
 
+  const nextBoot = state.bootId ?? '';
+  const nextKey = `${nextBoot}:${state.rev}`;
+  // Daemon restarted (new bootId, or rev went down): rev numbers are reused, so drop everything keyed by them.
+  if (boot !== null && (nextBoot !== boot || state.rev < rev)) {
+    previewCache = new Map();
+    resetPower();
+  }
+
   const next = new Set(t.alloc);
   // Pulse what changed, so edits made by Claude (or undo) are visible. Skip the first state and tree-version changes.
-  if (tree && tree.version === t.version && state.rev !== rev) {
+  if (tree && tree.version === t.version && nextKey !== stateKey()) {
     const until = performance.now() + PULSE_MS;
     for (const id of next) if (!allocSet.has(id)) pulses.set(id, { color: ADD_PULSE, until });
     for (const id of allocSet) if (!next.has(id)) pulses.set(id, { color: DEL_PULSE, until });
   }
   tree = t;
   rev = state.rev;
+  boot = nextBoot;
   allocSet = next;
   modeOf = new Map(Object.entries(t.allocMode || {}).map(([id, m]) => [Number(id), m]));
   overrides = t.overrides || {};
@@ -138,6 +180,7 @@ export function renderTree(state) {
     if (hover && (hover.hidden || !byId.has(hover.id))) setHover(null);
     else if (hover) invalidateHoverPreview();
   }
+  kickPower();
   requestDraw();
 }
 
@@ -157,6 +200,10 @@ async function loadData(version) {
   }
   view.fitted = false;
   maybeInitialFit();
+  if (pendingFocus !== null) {
+    focusNode(pendingFocus);
+    pendingFocus = null;
+  }
   requestDraw();
 }
 
@@ -295,6 +342,8 @@ function draw() {
   // Nodes, batched by style.
   const minR = 1.3 * px;
   const styles = { other: [], unalloc: [], alloc: [], ws1: [], ws2: [], ring: [] };
+  const heat = new Map(); // heat level (-HEAT_LEVELS..HEAT_LEVELS, never 0) -> nodes
+  const powerOn = powerStat !== 'off' && power.results.size > 0;
   const visible = [];
   for (const n of nodes) {
     if (n.hidden || n.x < x0 || n.x > x1 || n.y < y0 || n.y > y1) continue;
@@ -302,12 +351,22 @@ function draw() {
     if (n.type === 'ClassStart' || n.type === 'AscendClassStart') { styles.ring.push(n); continue; }
     let st;
     if (allocSet.has(n.id)) { const m = modeOf.get(n.id); st = m === 1 ? 'ws1' : m === 2 ? 'ws2' : 'alloc'; }
-    else st = n.asc && n.asc !== curAsc ? 'other' : 'unalloc';
+    else if (n.asc && n.asc !== curAsc) st = 'other';
+    else {
+      const level = powerOn ? heatLevel(power.results.get(n.id)) : 0;
+      if (level) {
+        if (!heat.has(level)) heat.set(level, []);
+        heat.get(level).push(n);
+        continue;
+      }
+      st = 'unalloc';
+    }
     styles[st].push(n);
   }
   const nlw = Math.max(3, 1 * px);
   fillNodes(styles.other, FILL_OTHER_ASC, STROKE_OTHER_ASC, nlw, minR);
   fillNodes(styles.unalloc, FILL_UNALLOC, STROKE_UNALLOC, nlw, minR);
+  for (const [level, list] of heat) fillNodes(list, heatColor(level, 0), heatColor(level, 1), nlw, minR);
   fillNodes(styles.alloc, GOLD, '#f3dfa8', nlw, minR);
   fillNodes(styles.ws1, WS_COLOR[1], '#ffb0b0', nlw, minR);
   fillNodes(styles.ws2, WS_COLOR[2], '#b0ffc8', nlw, minR);
@@ -330,8 +389,22 @@ function draw() {
     const list = visible.filter((n) => searchMatches.has(n.id));
     ringNodes(list, SEARCH_COLOR, 4 * px, 2.5 * px);
   }
+  // Top-N ring and focus pulse sizes chosen without rendering. -- verify this
+  if (powerOn && power.top.size) ringNodes(visible.filter((n) => power.top.has(n.id) && !allocSet.has(n.id)), TOP_COLOR, 5 * px, 2.5 * px);
   if (pathNodes.size) ringNodes(visible.filter((n) => pathNodes.has(n.id)), pathRefund ? REFUND_COLOR : PATH_COLOR, 3 * px, 1.5 * px);
   if (hover) ringNodes([hover], '#ffffff', 5 * px, 2 * px);
+  if (focusPulse) {
+    const left = focusPulse.until - performance.now();
+    const n = byId.get(focusPulse.id);
+    if (left <= 0 || !n) focusPulse = null;
+    else {
+      const phase = (left % 500) / 500; // four expanding rings over FOCUS_MS
+      g.globalAlpha = 0.3 + 0.7 * phase;
+      ringNodes([n], FOCUS_COLOR, (4 + (1 - phase) * 20) * px, 3 * px);
+      g.globalAlpha = 1;
+      requestDraw();
+    }
+  }
   if (pulses.size) {
     const now = performance.now();
     for (const [id, p] of pulses) {
@@ -556,7 +629,7 @@ function setHover(n) {
   requestDraw();
 }
 
-function previewKey(n) { return `${rev}:${n.id}:${n.isAttribute || !allocSet.has(n.id) ? attrChoice : 0}`; }
+function previewKey(n) { return `${stateKey()}:${n.id}:${n.isAttribute || !allocSet.has(n.id) ? attrChoice : 0}`; }
 
 function invalidateHoverPreview() {
   if (!hover) return;
@@ -571,7 +644,8 @@ function requestPreview() {
   const n = hover;
   if (!n || pointer.dragging) return;
   const key = previewKey(n);
-  const cached = previewCache.get(key);
+  const cache = previewCache;
+  const cached = cache.get(key);
   if (cached) { applyPreview(n, cached); return; }
   previewTimer = setTimeout(async () => {
     let res;
@@ -580,8 +654,8 @@ function requestPreview() {
     } catch {
       return; // e.g. the build changed under us; the next hover retries
     }
-    if (previewCache.size > 300) previewCache.clear();
-    previewCache.set(key, res);
+    if (cache.size > 300) cache.clear();
+    cache.set(key, res);
     if (hover === n && previewKey(n) === key) applyPreview(n, res);
   }, PREVIEW_DELAY);
 }
@@ -631,6 +705,8 @@ function showTip() {
     h('ul', { class: 'sd' }, sd.map((line) => h('li', null, colorText(line)))),
   ];
   if (n.isAttribute && !alloc) kids.push(h('div', { class: 'muted', text: `Will be allocated as ${ATTRS[attrChoice - 1][1]}` }));
+  const pr = powerStat !== 'off' ? power.results.get(n.id) : null;
+  if (pr && !!pr.alloc === alloc) kids.push(powerLine(pr)); // skip results from before this node was (de)allocated
 
   if (preview) {
     if (preview.unreachable) kids.push(h('div', { class: 'tree-hint down', text: 'Not reachable from your tree' }));
@@ -646,6 +722,21 @@ function showTip() {
   tip.replaceChildren(...kids);
   tip.hidden = false;
   placeTip();
+}
+
+function signed(v) { return `${v > 0 ? '+' : ''}${fmtNum(v)}`; }
+
+function powerLine(r) {
+  const value = r.path ?? r.node;
+  let text;
+  if (r.alloc) {
+    text = `Refund ${power.label}: ${signed(r.node)}`;
+    if (r.path != null) text += ` · with ${r.dist - 1} dependent${r.dist === 2 ? '' : 's'}: ${signed(r.path)}`;
+  } else {
+    text = `Power (${power.label}): ${signed(r.node)}`;
+    if (r.path != null) text += ` · with path: ${signed(r.path)} (${signed(r.perPoint)}/point over ${r.dist})`;
+  }
+  return h('div', { class: `tree-power ${value > 0 ? 'up' : value < 0 ? 'down' : 'muted'}`, text });
 }
 
 function deltaBlock(title, rows) {
@@ -684,4 +775,131 @@ function updateSearch() {
     if (hay.includes(q)) searchMatches.add(n.id);
   }
   searchCount.textContent = `${searchMatches.size} match${searchMatches.size === 1 ? '' : 'es'}`;
+}
+
+// ---------------------------------------------------------------- node power heat map
+// One nodePower call at a time; each computes ~POWER_BUDGET_MS of nodes on the daemon (nearest first) and returns them.
+function powerKey() { return `${powerStat}:${attrChoice}`; }
+function powerVisible() { return wrap.clientWidth > 0 && !document.hidden; } // clientWidth is 0 while the tab is display:none
+
+function resetPower() {
+  power.gen++; // makes an in-flight chain drop its reply and stop
+  Object.assign(power, { key: null, rev: null, startRev: null, cursor: 0, done: false, error: null, computed: 0, total: 0, label: '', max: 0, min: 0 });
+  power.results = new Map();
+  power.top = new Set();
+}
+
+// Start (or resume) the chain if power is on, the tree is visible and the results are not current.
+function kickPower() {
+  if (powerStat !== 'off' && power.key !== powerKey()) {
+    resetPower();
+    power.key = powerKey();
+  }
+  syncPowerProgress();
+  if (powerStat === 'off' || power.running || !powerVisible()) return;
+  // startRev: don't run another chain for the same state when the daemon's rev differs from the state's.
+  // power.rev is the daemon's own number; renderTree resets power on a daemon restart, so it is never from another boot.
+  if (power.done && (power.rev === rev || power.startRev === stateKey())) return;
+  power.done = false;
+  power.startRev = stateKey();
+  powerLoop();
+}
+
+async function powerLoop() {
+  const gen = power.gen;
+  power.running = true;
+  try {
+    while (gen === power.gen && powerStat !== 'off' && powerVisible()) {
+      // rev = the revision our cursor belongs to; the daemon restarts us from 0 if the build has changed since.
+      const args = { stat: powerStat, attr: attrChoice, refund: true, budgetMs: POWER_BUDGET_MS, cursor: power.cursor };
+      if (power.rev !== null) args.rev = power.rev;
+      let res;
+      try {
+        res = await api('nodePower', args);
+      } catch (e) {
+        if (gen === power.gen) power.error = e.message; // retried on the next state refresh / tab show
+        break;
+      }
+      if (gen !== power.gen) break;
+      applyPower(res);
+      if (res.done) { power.done = true; break; }
+    }
+  } finally {
+    power.running = false;
+  }
+  syncPowerProgress();
+  // The key or the build changed while a request was in flight (renderTree's kick was ignored while running).
+  if (gen !== power.gen || stateKey() !== power.startRev) kickPower();
+}
+
+function applyPower(res) {
+  if (res.rev !== power.rev) {
+    power.results = new Map();
+    power.rev = res.rev;
+  }
+  for (const r of res.results) power.results.set(r.id, r);
+  power.cursor = res.from + res.results.length;
+  Object.assign(power, { error: null, computed: res.computed, total: res.total, label: res.label, max: res.max, min: res.min });
+  const top = [];
+  for (const r of power.results.values()) if (!r.alloc && !r.asc && r.node > 0) top.push(r);
+  top.sort((a, b) => b.node - a.node);
+  power.top = new Set(top.slice(0, TOP_COUNT).map((r) => r.id));
+  syncPowerProgress();
+  if (hover && res.results.some((r) => r.id === hover.id)) showTip();
+  requestDraw();
+}
+
+function syncPowerProgress() {
+  if (!powerProgress) return;
+  let text = '';
+  if (powerStat !== 'off') {
+    if (power.error) text = 'error';
+    else if (!power.total) text = '…';
+    else text = power.done && power.computed >= power.total ? `${power.total} nodes` : `${power.computed}/${power.total}`;
+  }
+  powerProgress.textContent = text;
+  powerProgress.title = power.error || '';
+}
+
+// Bucketed so nodes can still be filled in batches. Curve from PoB's heat map: sqrt(value / max * 1.5), capped at 1
+// (Classes/PassiveTreeView.lua:1007-1008); negative values are scaled against the most negative one.
+function heatLevel(r) {
+  if (!r || r.alloc) return 0;
+  const v = r.node;
+  if (v > 0 && power.max > 0) return Math.max(1, Math.ceil(Math.min(1, Math.sqrt(v / power.max * 1.5)) * HEAT_LEVELS));
+  if (v < 0 && power.min < 0) return -Math.max(1, Math.ceil(Math.min(1, Math.sqrt(v / power.min * 1.5)) * HEAT_LEVELS));
+  return 0;
+}
+
+// Dim to bright red for gains, dim to bright blue for losses; stroke = 1 is the lighter outline. Not seen on a real canvas yet. -- verify this
+function heatColor(level, stroke) {
+  const t = Math.abs(level) / HEAT_LEVELS;
+  const lift = stroke ? 60 : 0;
+  const c = level > 0
+    ? [70 + 185 * t, 18 + 40 * t, 18 + 20 * t]
+    : [25 + 35 * t, 45 + 95 * t, 90 + 165 * t];
+  return `rgb(${c.map((x) => Math.min(255, Math.round(x + lift))).join(',')})`;
+}
+
+// ---------------------------------------------------------------- focus requests
+function onFocused(e) {
+  const d = e.detail;
+  if (!d || d.kind !== 'node') return;
+  const id = Number(d.id);
+  if (!data) { pendingFocus = id; return; }
+  focusNode(id);
+}
+
+function focusNode(id) {
+  const n = byId.get(id);
+  if (!n || n.hidden) return;
+  // The tab may have just been shown and the ResizeObserver not have run yet.
+  if (!W || !H) resize();
+  view.x = n.x;
+  view.y = n.y;
+  view.scale = clampScale(Math.min(Math.max(view.scale, 0.15), 0.6)); // zoom range picked by eye -- verify this
+  view.fitted = true; // don't let a pending initial fit move the view away
+  focusPulse = { id, until: performance.now() + FOCUS_MS };
+  if (hover) placeTip();
+  requestDraw();
 }

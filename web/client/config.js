@@ -11,9 +11,12 @@ const ui = {
   customBox: null,
   sectionsBox: null,
   all: false,
-  rev: 0, // state.rev at the last render
+  rev: -1, // state.rev at the last render
+  boot: null, // state.bootId ?? '' at the last render; null before the first one
+  stateKey: '', // `${boot}:${rev}`: rev alone is reused after a daemon restart
+  restarts: 0, // bumped on a daemon restart so replies to requests sent before it are dropped
   data: null, // last configOptions reply
-  dataKey: '', // `${rev}:${all}` of ui.data
+  dataKey: '', // `${stateKey}:${all}` of ui.data
   pendingKey: '', // key of the request in flight
   renderedSig: '',
   cards: new Map(), // section name -> card element
@@ -23,8 +26,13 @@ const ui = {
 
 export function renderConfig(el, state) {
   if (!ui.root || ui.root.parentNode !== el) buildSkeleton(el);
+  const boot = state.bootId ?? '';
+  // Daemon restarted (new bootId, or rev went down): forget the reply and any request keyed by the old revisions.
+  if (ui.boot !== null && (boot !== ui.boot || state.rev < ui.rev)) { ui.dataKey = ''; ui.pendingKey = ''; ui.restarts++; }
+  ui.boot = boot;
   ui.rev = state.rev;
-  const key = `${state.rev}:${ui.all}`;
+  ui.stateKey = `${boot}:${state.rev}`;
+  const key = `${ui.stateKey}:${ui.all}`;
   if (key !== ui.dataKey && key !== ui.pendingKey) load(key);
   renderOptions();
   renderCustomMods(state.config);
@@ -36,7 +44,7 @@ function buildSkeleton(el) {
     type: 'checkbox',
     onchange: () => {
       ui.all = ui.showAll.checked;
-      load(`${ui.rev}:${ui.all}`);
+      load(`${ui.stateKey}:${ui.all}`);
     },
   });
   ui.count = h('span', { class: 'muted' });
@@ -55,18 +63,63 @@ function buildSkeleton(el) {
 
 async function load(key) {
   ui.pendingKey = key;
+  const restarts = ui.restarts;
   let data;
   try {
     data = await api('configOptions', { all: ui.all });
   } catch (e) {
-    if (ui.pendingKey === key) { ui.pendingKey = ''; toast(`configOptions: ${e.message}`, true); }
+    if (ui.pendingKey === key && ui.restarts === restarts) { ui.pendingKey = ''; toast(`configOptions: ${e.message}`, true); }
     return;
   }
-  if (ui.pendingKey !== key) return; // a newer request superseded this one
+  if (ui.pendingKey !== key || ui.restarts !== restarts) return; // a newer request (or a daemon restart) superseded this one
   ui.pendingKey = '';
   ui.data = data;
   ui.dataKey = key;
   renderOptions();
+  focusPending();
+}
+
+// ---------------------------------------------------------------- focus requests ('pob:focused' {kind:'config', var})
+let focusVar = null; // option to reveal once its row is loaded
+
+window.addEventListener('pob:focused', (e) => {
+  if (e.detail?.kind !== 'config' || !e.detail.var) return;
+  focusVar = String(e.detail.var);
+  focusPending();
+});
+
+// Make the option visible (filter, Show all), scroll to it, focus its control and flash the row.
+// Called again after every load until the option is found.
+function focusPending() {
+  if (!focusVar || !ui.root || !ui.data) return;
+  let row = null;
+  for (const sec of ui.data.sections) {
+    row = sec.rows.find((r) => r.var === focusVar);
+    if (row) break;
+  }
+  if (!row) {
+    if (ui.pendingKey) return; // the list is being reloaded; retry when it arrives
+    if (ui.all) { toast(`Unknown config option ${focusVar}`, true); focusVar = null; return; }
+    // Hidden because its condition isn't met by the build: list everything.
+    ui.all = true;
+    ui.showAll.checked = true;
+    load(`${ui.stateKey}:true`);
+    return;
+  }
+  focusVar = null;
+  const q = ui.filter.value.trim().toLowerCase();
+  if (q && !row.label.toLowerCase().includes(q) && !row.var.toLowerCase().includes(q)) {
+    ui.filter.value = '';
+    renderOptions();
+  }
+  const entry = ui.rows.get(row.idx);
+  if (!entry || !entry.el.isConnected) return;
+  entry.el.scrollIntoView({ block: 'center' }); // centred so the sticky toolbar can't cover it // verify this
+  entry.control.focus({ preventScroll: true });
+  entry.el.classList.remove('cfg-flash');
+  void entry.el.offsetWidth; // restart the animation
+  entry.el.classList.add('cfg-flash');
+  entry.el.addEventListener('animationend', () => entry.el.classList.remove('cfg-flash'), { once: true });
 }
 
 // ---------------------------------------------------------------- options

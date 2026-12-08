@@ -519,6 +519,157 @@ ctx.register("previewNode", function(args)
 	return res
 end)
 
+---------------------------------------------------------------- node power heat map (read-only, chunked)
+-- Mirrors CalcsTab:PowerBuilder (Classes/CalcsTab.lua:551-680), which runs as a coroutine yielding every 100 ms; here each
+-- nodePower call computes for up to budgetMs and keeps the rest of the job for the next call.
+local POWER_ALIASES = { dps = "FullDPS", life = "Life", es = "EnergyShield", ehp = "TotalEHP" }
+local POWER_MAX_JOBS = 4 -- jobs kept per build revision (different stat/attr/refund/path combinations)
+local power = { rev = nil, jobs = {}, count = 0 }
+
+local function powerStatEntry(name)
+	local stat = POWER_ALIASES[tostring(name):lower()] or tostring(name)
+	for _, e in ipairs(data.powerStatList) do
+		if e.stat == stat and not e.ignoreForNodes then return e end
+	end
+	error("unknown power stat '" .. stat .. "'; use dps, life, es, ehp or a stat from PoB's node power list (e.g. Armour, Mana)", 0)
+end
+
+local function newPowerJob(entry, attr, refund, withPath)
+	local spec = build.spec
+	local granted = build.calcsTab.mainEnv.grantedPassives
+	local list = {}
+	for id, node in pairs(spec.nodes) do
+		-- Generic attribute nodes have modKey "" (PoB skips them); they are evaluated as the chosen attribute instead.
+		if (node.modKey ~= "" or node.isAttribute) and not granted[id] and not isStartNode(node) and node.type ~= "OnlyImage" then
+			-- node.path is nil for unreachable nodes, other ascendancies and locked unlockConstraint nodes.
+			if (node.alloc and refund) or (not node.alloc and node.path) then t_insert(list, node) end
+		end
+	end
+	-- Nearby nodes first (allocated nodes have pathDist 0), like PoB's distance-ordered pass.
+	t_sort(list, function(a, b)
+		local da, db = a.alloc and 0 or a.pathDist, b.alloc and 0 or b.pathDist
+		if da ~= db then return da < db end
+		return a.id < b.id
+	end)
+	local queue = {}
+	for i, node in ipairs(list) do queue[i] = node.id end
+	local _, calcBase = build.calcsTab:GetMiscCalculator()
+	-- GetFromOutput falls back to CombinedDPS (+ minion) when no group is in Full DPS (calcBase.FullDPS is nil then).
+	local label = (entry.stat == "FullDPS" and calcBase.FullDPS == nil) and "Combined DPS" or entry.label
+	return {
+		entry = entry, label = label, attr = attr, withPath = withPath,
+		useFullDPS = entry.stat == "FullDPS",
+		base = data.powerStatList.GetFromOutput(calcBase, entry),
+		queue = queue, nextIndex = 1, results = {}, cache = {}, errors = 0,
+	}
+end
+
+local function powerValue(job, output)
+	local v = data.powerStatList.GetFromOutput(output, job.entry) - job.base
+	if v ~= v or v == math.huge or v == -math.huge then return 0 end
+	return math.floor(v * 1000 + 0.5) / 1000
+end
+
+local function computePower(job, node, calcFunc)
+	local function calc(override) return powerValue(job, calcFunc(override, job.useFullDPS)) end
+	local r = { id = node.id }
+	if node.alloc then
+		r.alloc = true
+		-- Same-modKey nodes are assumed to have the same effect, as PoB does (this ignores jewel-radius differences). -- verify this
+		local key = "-" .. node.modKey
+		if job.cache[key] == nil then job.cache[key] = calc({ removeNodes = { [node] = true } }) end
+		r.node = job.cache[key]
+		if job.withPath and #node.depends > 1 then
+			local set = {}
+			for _, n in ipairs(node.depends) do set[n] = true end
+			r.path = calc({ removeNodes = set })
+			r.dist = #node.depends
+			r.perPoint = math.floor(r.path / r.dist * 1000 + 0.5) / 1000
+		end
+		return r
+	end
+	local target = node.isAttribute and attributeCopy(node, job.attr) or node
+	local key = node.isAttribute and ("\0attr" .. job.attr) or node.modKey
+	if job.cache[key] == nil then job.cache[key] = calc({ addNodes = { [target] = true } }) end
+	r.node = job.cache[key]
+	r.dist = node.pathDist
+	if node.ascendancyName then r.asc = true end
+	if job.withPath and node.pathDist > 1 then
+		-- Same substitution as previewNode: AllocNode turns every attribute node on the path into the chosen attribute.
+		local set = {}
+		for _, n in ipairs(node.path) do
+			if n == node then set[target] = true
+			elseif n.isAttribute then set[attributeCopy(n, job.attr)] = true
+			else set[n] = true end
+		end
+		r.path = calc({ addNodes = set })
+		r.perPoint = math.floor(r.path / node.pathDist * 1000 + 0.5) / 1000
+	end
+	return r
+end
+
+ctx.register("nodePower", function(args)
+	local spec = build.spec
+	local entry = powerStatEntry(args.stat or "dps")
+	local attr = parseAttr(args.attr) or spec.attributeIndex or 1
+	local refund = args.refund == true
+	local withPath = args.path ~= false
+	-- Jobs hold only ids and numbers and are valid for one build revision.
+	if power.rev ~= ctx.rev then
+		power.rev, power.jobs, power.count = ctx.rev, {}, 0
+	end
+	local jobKey = t_concat({ entry.stat, attr, tostring(refund), tostring(withPath) }, ":")
+	local job = power.jobs[jobKey]
+	if not job then
+		if power.count >= POWER_MAX_JOBS then power.jobs, power.count = {}, 0 end
+		job = newPowerJob(entry, attr, refund, withPath)
+		power.jobs[jobKey] = job
+		power.count = power.count + 1
+	end
+
+	local budget = math.max(1, math.min(tonumber(args.budgetMs) or 150, 2000)) / 1000
+	local from = math.floor(tonumber(args.cursor) or 0)
+	-- A cursor from another revision indexes a different result list: start the caller over.
+	if args.rev ~= nil and tonumber(args.rev) ~= ctx.rev then from = 0 end
+	from = math.max(0, math.min(from, #job.results))
+
+	if job.queue[job.nextIndex] then
+		local calcFunc = build.calcsTab:GetMiscCalculator()
+		-- With viewMode "TREE" (saved in the build) calcFunc also runs Full DPS for every call, even when asked not to
+		-- (Modules/Calcs.lua:124,136). Non-DPS stats don't need it; skipping it measured ~2.7x faster (one small build). -- verify this
+		local viewMode = build.viewMode
+		if not job.useFullDPS then build.viewMode = "CALCS" end
+		local deadline = os.clock() + budget
+		local ok, err = pcall(function()
+			repeat
+				local node = spec.nodes[job.queue[job.nextIndex]]
+				job.nextIndex = job.nextIndex + 1
+				local okNode, r = pcall(computePower, job, node, calcFunc)
+				if okNode then t_insert(job.results, r) else job.errors = job.errors + 1 end
+			until not job.queue[job.nextIndex] or os.clock() >= deadline
+		end)
+		build.viewMode = viewMode
+		if not ok then error(err, 0) end
+	end
+
+	local out, maxV, minV = {}, 0, 0
+	for i = from + 1, #job.results do t_insert(out, job.results[i]) end
+	-- Scale over unallocated non-ascendancy nodes, like PoB's powerMax.
+	for _, r in ipairs(job.results) do
+		if not r.alloc and not r.asc then
+			if r.node > maxV then maxV = r.node end
+			if r.node < minV then minV = r.node end
+		end
+	end
+	local done = job.queue[job.nextIndex] == nil
+	return {
+		rev = ctx.rev, stat = entry.stat, label = job.label, attr = attr,
+		from = from, cursor = (not done) and #job.results or nil, done = done,
+		computed = job.nextIndex - 1, total = #job.queue, errors = job.errors, -- computed counts failed nodes too
+		results = out, max = maxV, min = minV,
+	}
+end)
+
 ---------------------------------------------------------------- search (read-only)
 local TYPE_RANK = { Keystone = 1, Notable = 2, Socket = 3, Normal = 4 }
 

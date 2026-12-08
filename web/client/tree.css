@@ -7,3 +7,5 @@
 #treeTip .tree-meta { font-size: 11px; margin-bottom: 4px; }
 #treeTip .tree-rows { margin: 2px 0 0; padding: 0; list-style: none; }
 #treeTip .tree-hint { margin-top: 5px; font-size: 11px; }
+#treeToolbar .tree-power-progress { margin-left: 4px; min-width: 70px; font-size: 12px; }
+#treeTip .tree-power { margin-top: 4px; }

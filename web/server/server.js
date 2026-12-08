@@ -58,6 +58,41 @@ const pending = new Map(); // id -> {resolve, reject}
 const queue = []; // commands waiting for the daemon to be ready
 let restarts = [];
 const logTail = [];
+// The daemon is single-threaded: one command that never returns (e.g. a hostile build that makes the
+// XML parser backtrack for hours) would block every later request. If the oldest outstanding command
+// gets no reply in time, fail everything outstanding and kill the daemon; the restart restores the
+// last autosaved build (.state/current.xml).
+const DAEMON_TIMEOUT_MS = Number(process.env.POB_DAEMON_TIMEOUT_MS || 60000);
+let watchdog = null;
+let daemonStatus = 'starting'; // starting | ready | restarting | dead (sent to the page as the 'daemon' event)
+const DEAD_MSG = 'daemon stopped; restart the server';
+
+function setDaemonStatus(status) {
+  daemonStatus = status;
+  broadcast('daemon', { status });
+}
+
+function failAll(message) {
+  for (const [, p] of pending) p.reject(new Error(message));
+  pending.clear();
+  while (queue.length) queue.shift().reject(new Error(message));
+  armWatchdog();
+}
+
+// One head-of-line timer: commands run one at a time, so each reply restarts the clock for the next one.
+function armWatchdog() {
+  clearTimeout(watchdog);
+  watchdog = pending.size ? setTimeout(onDaemonTimeout, DAEMON_TIMEOUT_MS) : null;
+}
+
+function onDaemonTimeout() {
+  const head = pending.values().next().value;
+  const what = head ? `'${head.msg.cmd}'` : 'a command';
+  console.error(`[server] daemon did not answer ${what} within ${DAEMON_TIMEOUT_MS / 1000} s; killing it`);
+  daemonReady = false;
+  failAll(`the engine did not answer ${what} within ${DAEMON_TIMEOUT_MS / 1000} s, so it was restarted (the last saved build is restored)`);
+  if (daemon) daemon.kill('SIGKILL');
+}
 
 function logLine(line) {
   logTail.push(line);
@@ -69,7 +104,18 @@ function startDaemon() {
   daemonReady = false;
   const luaPath = '../runtime/lua/?.lua;../runtime/lua/?/init.lua;' + (process.env.LUA_PATH || ';');
   const env = { ...process.env, LUA_PATH: luaPath, POB_WEB_STATE: STATE_DIR };
-  daemon = spawn(LUAJIT, [path.join(WEB_DIR, 'daemon', 'pobd.lua')], { cwd: SRC_DIR, env, stdio: ['pipe', 'pipe', 'pipe'] });
+  const child = spawn(LUAJIT, [path.join(WEB_DIR, 'daemon', 'pobd.lua')], { cwd: SRC_DIR, env, stdio: ['pipe', 'pipe', 'pipe'] });
+  daemon = child;
+  // Writes to a daemon that just died fail with EPIPE; without a listener that would crash the server.
+  child.stdin.on('error', (e) => logLine(`daemon stdin: ${e.message}`));
+  child.on('error', (e) => {
+    console.error(`[server] daemon: ${e.message}`);
+    if (!child.pid) { // could not start at all (e.g. luajit not found); 'exit' may never come
+      daemonReady = false;
+      failAll(DEAD_MSG);
+      setDaemonStatus('dead');
+    }
+  });
   let buf = '';
   daemon.stdout.on('data', (chunk) => {
     buf += chunk.toString('utf8');
@@ -89,19 +135,23 @@ function startDaemon() {
     let nl;
     while ((nl = ebuf.indexOf('\n')) >= 0) { logLine(ebuf.slice(0, nl)); ebuf = ebuf.slice(nl + 1); }
   });
-  daemon.on('exit', (code, signal) => {
+  child.on('exit', (code, signal) => {
     daemonReady = false;
     console.error(`[server] daemon exited (code=${code} signal=${signal})`);
     for (const [, p] of pending) p.reject(new Error('daemon exited'));
     pending.clear();
+    armWatchdog();
     const now = Date.now();
     restarts = restarts.filter((t) => now - t < 60000);
     if (restarts.length >= 3) {
       console.error('[server] daemon crashed 3 times in a minute; not restarting. Last log lines:');
       console.error(logTail.slice(-30).join('\n'));
+      failAll(DEAD_MSG);
+      setDaemonStatus('dead');
       return;
     }
     restarts.push(now);
+    setDaemonStatus('restarting');
     setTimeout(startDaemon, 500);
   });
 }
@@ -110,7 +160,8 @@ function onDaemonMessage(msg) {
   if (msg.type === 'ready') {
     daemonReady = true;
     console.log(`[server] daemon ready (${msg.bootMs} ms)`);
-    broadcast('change', { rev: msg.rev, actor: 'system', summary: msg.restored ? 'Restored last session' : 'New build', deltas: [] });
+    setDaemonStatus('ready');
+    broadcast('change', { rev: msg.rev, bootId: msg.bootId, actor: 'system', summary: msg.restored ? 'Restored last session' : 'New build', deltas: [] });
     while (queue.length) sendToDaemon(queue.shift());
     return;
   }
@@ -121,20 +172,100 @@ function onDaemonMessage(msg) {
   const p = pending.get(msg.id);
   if (!p) return;
   pending.delete(msg.id);
+  armWatchdog();
   p.resolve(msg);
 }
 
 function sendToDaemon(item) {
   pending.set(item.msg.id, item);
+  if (pending.size === 1) armWatchdog();
   daemon.stdin.write(JSON.stringify(item.msg) + '\n');
 }
 
 function callDaemon(cmd, args, actor) {
   return new Promise((resolve, reject) => {
+    if (daemonStatus === 'dead') return reject(new Error(DEAD_MSG));
     const item = { msg: { id: nextId++, cmd, args: args || {}, actor }, resolve, reject };
     if (daemonReady) sendToDaemon(item); else queue.push(item);
   });
 }
+
+// ---------------------------------------------------------------- build links (begin)
+// importCode with a pobb.in / poe.ninja link: the server downloads the code (the daemon has no network).
+// SSRF (CWE-918): exact host allowlist, only a strict id taken from a known path shape, and the
+// download URL is rebuilt from constants. PoB's BuildSiteTools rewriting is deliberately not reused:
+// its patterns are unanchored and pass "../" and query strings through.
+const LINK_SITES = new Map([
+  ['pobb.in', { label: 'pobb.in', path: /^\/(?:pob\/)?([A-Za-z0-9_-]{1,64})$/, link: 'https://pobb.in/', raw: 'https://pobb.in/pob/' }],
+  ['poe.ninja', { label: 'poe.ninja', path: /^\/poe2\/pob\/(?:raw\/)?([A-Za-z0-9_-]{1,64})$/, link: 'https://poe.ninja/poe2/pob/', raw: 'https://poe.ninja/poe2/pob/raw/' }],
+]);
+const LINK_ONLY = 'only pobb.in and poe.ninja links are supported (https://pobb.in/<id> or https://poe.ninja/poe2/pob/<id>)';
+const LINK_TIMEOUT_MS = 10000;
+const LINK_MAX_BYTES = 2 * 1024 * 1024;
+
+function looksLikeLink(s) {
+  return typeof s === 'string' && /^\s*[A-Za-z][A-Za-z0-9+.-]*:\/\//.test(s);
+}
+
+// Returns { label, link, rawUrl } or throws with a message for the user.
+function resolveBuildLink(text) {
+  const s = String(text).trim();
+  // new URL() silently resolves "..", "%2e%2e" and "\", so check the raw text first.
+  if (s.length > 200 || !/^[A-Za-z0-9:/._-]+$/.test(s) || s.includes('..')) {
+    throw new Error(/[?#]/.test(s) ? `links with ?query or #fragment parts aren't supported; ${LINK_ONLY}` : LINK_ONLY);
+  }
+  let url;
+  try { url = new URL(s); } catch { throw new Error(LINK_ONLY); }
+  const site = LINK_SITES.get(url.hostname);
+  if (!site || url.username || url.password || url.port || url.search || url.hash) throw new Error(LINK_ONLY);
+  if (url.protocol !== 'https:') throw new Error(`only https:// links are supported`);
+  const m = site.path.exec(url.pathname);
+  if (!m) throw new Error(`not a ${site.label} build link; ${LINK_ONLY}`);
+  return { label: site.label, link: site.link + m[1], rawUrl: site.raw + m[1] };
+}
+
+// Downloads and returns the build code at rawUrl (built by resolveBuildLink). Throws with a user message.
+async function fetchBuildCode(rawUrl, label, { timeoutMs = LINK_TIMEOUT_MS, maxBytes = LINK_MAX_BYTES } = {}) {
+  let res;
+  try {
+    // Node's fetch sends no cookies; redirect:'error' so a redirect can't lead anywhere else.
+    res = await fetch(rawUrl, { redirect: 'error', signal: AbortSignal.timeout(timeoutMs), headers: { 'User-Agent': 'PoBrowser2', Accept: 'text/plain' } });
+  } catch (e) {
+    throw new Error(linkFetchError(e, label, timeoutMs));
+  }
+  if (res.status !== 200) {
+    res.body?.cancel().catch(() => {});
+    throw new Error(`${label} returned ${res.status}${res.status === 404 ? ' (no build with that id)' : ''}`);
+  }
+  if (Number(res.headers.get('content-length')) > maxBytes) {
+    res.body?.cancel().catch(() => {});
+    throw new Error(`${label} sent more than ${maxBytes} bytes`);
+  }
+  const chunks = [];
+  let size = 0;
+  try {
+    for await (const chunk of res.body) {
+      size += chunk.length;
+      if (size > maxBytes) break; // leaving the loop cancels the download
+      chunks.push(chunk);
+    }
+  } catch (e) {
+    throw new Error(linkFetchError(e, label, timeoutMs));
+  }
+  if (size > maxBytes) throw new Error(`${label} sent more than ${maxBytes} bytes`);
+  const code = Buffer.concat(chunks).toString('utf8').trim();
+  if (!/^[A-Za-z0-9_-]+={0,2}$/.test(code)) throw new Error(`${label} did not return a PoB build code`);
+  return code;
+}
+
+function linkFetchError(e, label, timeoutMs) {
+  if (e && e.name === 'TimeoutError') return `${label} did not answer within ${timeoutMs / 1000} s`;
+  const cause = e && e.cause && e.cause.message;
+  // verify this: undici's cause text ('unexpected redirect') was only checked on Node 22; other wording falls through safely.
+  if (cause && /redirect/i.test(cause)) return `${label} answered with a redirect, which is not followed`;
+  return `could not reach ${label}: ${cause || (e && e.message) || e}`;
+}
+// ---------------------------------------------------------------- build links (end)
 
 // ---------------------------------------------------------------- events
 const clients = new Set();
@@ -160,7 +291,9 @@ function send(res, status, body, headers = {}) {
 }
 
 function serveStatic(req, res) {
-  let rel = decodeURIComponent(new URL(req.url, 'http://x').pathname);
+  let rel;
+  try { rel = decodeURIComponent(new URL(req.url, 'http://x').pathname); } catch { return send(res, 400, 'bad path'); }
+  if (rel.includes('\0')) return send(res, 400, 'bad path'); // fs throws synchronously on NUL bytes
   if (rel === '/') rel = '/index.html';
   const file = path.resolve(CLIENT_DIR, '.' + rel);
   if (!file.startsWith(CLIENT_DIR + path.sep)) return send(res, 404, 'not found');
@@ -184,7 +317,22 @@ function readBody(req) {
   });
 }
 
-const server = http.createServer(async (req, res) => {
+// Any exception while handling a request (e.g. a request target new URL() rejects) answers 400
+// instead of becoming an unhandled rejection that would stop the server.
+const server = http.createServer((req, res) => {
+  handleRequest(req, res).catch((e) => {
+    console.error(`[server] ${req.method} request failed: ${e && e.message}`);
+    if (res.headersSent) res.destroy();
+    else send(res, 400, { ok: false, error: 'bad request' });
+  });
+});
+server.on('clientError', (err, socket) => {
+  if (socket.writable && !socket.writableEnded) socket.end('HTTP/1.1 400 Bad Request\r\nConnection: close\r\n\r\n');
+  else socket.destroy();
+});
+process.on('unhandledRejection', (e) => console.error('[server] unhandled rejection:', e));
+
+async function handleRequest(req, res) {
   if (!allowedHosts.has(req.headers.host || '')) return send(res, 421, 'bad host');
   const origin = req.headers.origin;
   if (origin && !allowedOrigins.has(origin)) return send(res, 403, 'bad origin');
@@ -201,6 +349,7 @@ const server = http.createServer(async (req, res) => {
   if (url.pathname === '/api/events' && req.method === 'GET') {
     res.writeHead(200, { ...SECURITY_HEADERS, 'Content-Type': 'text/event-stream', 'Cache-Control': 'no-store', Connection: 'keep-alive' });
     res.write(': hello\n\n');
+    res.write(`event: daemon\ndata: ${JSON.stringify({ status: daemonStatus })}\n\n`);
     clients.add(res);
     req.on('close', () => clients.delete(res));
     return;
@@ -214,15 +363,27 @@ const server = http.createServer(async (req, res) => {
     if (typeof cmd !== 'string' || !/^[A-Za-z][A-Za-z0-9_]*$/.test(cmd)) return send(res, 400, { ok: false, error: 'bad cmd' });
     if (ADMIN_ONLY.has(cmd) && role !== 'admin') return send(res, 403, { ok: false, error: `${cmd} needs the admin token` });
     const actor = role === 'admin' ? 'claude' : 'you';
+    let cmdArgs = args;
+    if (cmd === 'importCode' && args && typeof args === 'object') {
+      // The importLink argument only ever comes from a link this server resolved and fetched itself.
+      const { importLink, ...rest } = args;
+      cmdArgs = rest;
+      if (looksLikeLink(rest.code)) {
+        try {
+          const target = resolveBuildLink(rest.code);
+          cmdArgs = { ...rest, code: await fetchBuildCode(target.rawUrl, target.label), importLink: target.link };
+        } catch (e) { return send(res, 400, { ok: false, error: e.message }); }
+      }
+    }
     let msg;
-    try { msg = await callDaemon(cmd, args, actor); } catch (e) { return send(res, 503, { ok: false, error: e.message }); }
+    try { msg = await callDaemon(cmd, cmdArgs, actor); } catch (e) { return send(res, 503, { ok: false, error: e.message }); }
     if (msg.change) broadcast('change', { ...msg.change, actor });
     return send(res, msg.ok ? 200 : 400, { ok: msg.ok, result: msg.result, error: msg.error, change: msg.change });
   }
 
   if (url.pathname === '/api/log' && req.method === 'GET') return send(res, 200, { ok: true, result: logTail });
   return send(res, 404, { ok: false, error: 'unknown endpoint' });
-});
+}
 
 server.listen(PORT, HOST, () => {
   console.log(`[PoBrowser2] open: http://${HOST}:${PORT}/#t=${tokens.ui}`);

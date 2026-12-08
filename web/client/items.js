@@ -9,7 +9,7 @@ let lastState = null;
 // ---------------------------------------------------------------- helpers
 
 // Format a PoB display-stat value using its printf-style fmt ('d', '.1f', '.2f%%', '+d%%').
-function fmtStat(v, fmt, signed) {
+export function fmtStat(v, fmt, signed) {
   if (typeof v !== 'number' || !isFinite(v)) return String(v);
   const m = /\.(\d)f/.exec(fmt || '');
   const dec = m ? Number(m[1]) : (fmt && fmt.includes('d') ? 0 : null);
@@ -29,6 +29,64 @@ function modLineEl(line) {
   const cls = ['modline', line.section];
   for (const f of ['crafted', 'fractured', 'desecrated', 'mutated', 'unsupported']) if (line[f]) cls.push(f);
   return h('div', { class: cls.join(' '), text: line.text });
+}
+
+// ---------------------------------------------------------------- "if removed" impact (also used by skills.js)
+
+const IMPACT_ROWS = 6; // rows shown before "+N more"
+
+// A box showing what the build loses without something. `cache` maps key -> { rev, asked, res?, err?, promise? }.
+// Renders a cached result at least as new as `rev`, else calls fetch() (once per key at a time) and fills the
+// box when the reply lands, if it is still on screen: panels rebuild on every refresh, and a rebuilt box
+// waits on the same promise. A reply asked for at an older rev (sent before a change) is fetched again;
+// one asked for at this rev is accepted even if its rev is lower (the daemon restarted and rev reset).
+export function impactBox(cache, key, rev, fetch, expanded, onExpand) {
+  const box = h('div', { class: 'impact' });
+  const show = () => {
+    let e = cache.get(key);
+    if (e && !e.promise && (e.rev >= rev || e.asked === rev)) { box.replaceChildren(...impactContent(e, expanded, onExpand)); return; }
+    if (!e || !e.promise) {
+      e = { rev, asked: rev };
+      e.promise = fetch().then((res) => { e.res = res; e.rev = res.rev; }, (err) => { e.err = err.message; })
+        .finally(() => { e.promise = null; });
+      cache.set(key, e);
+    }
+    if (!box.firstChild) box.append(h('span', { class: 'muted', text: 'Calculating…' }));
+    e.promise.then(() => { if (box.isConnected) show(); });
+  };
+  show();
+  return box;
+}
+
+// Keep only results for `rev` and in-flight requests. `!==` rather than `<`: rev restarts at 0 if the daemon restarts.
+export function pruneImpactCache(cache, rev) {
+  for (const [k, e] of cache) if (e.rev !== rev && e.asked !== rev && !e.promise) cache.delete(k);
+}
+
+function impactContent(e, expanded, onExpand) {
+  if (e.err) return [h('span', { class: 'error', text: e.err })];
+  const res = e.res;
+  if (res.reason) return [h('span', { class: 'muted', text: `If removed: n/a (${res.reason})` })];
+  const rows = [...(res.minion || []).map((d) => ({ ...d, label: `Minion ${d.label}` })), ...res.diffs];
+  if (!rows.length) return [h('span', { class: 'muted', text: 'If removed: no stat changes' })];
+  const shown = expanded ? rows : rows.slice(0, IMPACT_ROWS);
+  const out = [h('div', { class: 'impact-head', text: 'If removed:' }),
+    ...shown.map((d) => h('div', { class: `impact-row ${d.better ? 'up' : 'down'}`, title: `${fmtStat(d.before, d.fmt)} → ${fmtStat(d.after, d.fmt)}` },
+      h('span', { class: 'impact-num', text: fmtStat(d.diff, d.fmt, true) + (typeof d.pct === 'number' ? ` (${d.pct > 0 ? '+' : ''}${d.pct.toFixed(1)}%)` : '') }),
+      h('span', { text: ` ${d.label}` })))];
+  if (rows.length > shown.length) {
+    out.push(h('button', { class: 'impact-more', text: `+${rows.length - shown.length} more`, onclick: onExpand }));
+  }
+  return out;
+}
+
+// Scroll an element into view and flash it (restarting the animation if it is already running).
+export function flashEl(el, cls) {
+  el.scrollIntoView({ block: 'center', behavior: 'smooth' });
+  el.classList.remove(cls);
+  void el.offsetWidth; // reflow so re-adding the class restarts the animation
+  el.classList.add(cls);
+  setTimeout(() => el.classList.remove(cls), 1600);
 }
 
 // ---------------------------------------------------------------- persistent skeleton
@@ -59,6 +117,10 @@ function buildSkeleton(el) {
     editWarn: h('div', { class: 'error' }),
     editSave: null,
     editing: null, // { id, name }
+    // removal impact, per slot name
+    impactOpen: new Set(),
+    impactMore: new Set(),
+    impactCache: new Map(),
   };
 
   ui.left.append(ui.setBar, ui.grid, h('h4', { class: 'items-subhead', text: 'Unequipped items' }), ui.unequipped);
@@ -244,17 +306,26 @@ function renderSetBar(st) {
 function slotCard(s) {
   const it = s.item;
   const head = h('div', { class: 'items-slot-head' }, h('span', { class: 'items-slot-label', text: slotLabel(s) }));
-  const card = h('div', { class: `items-slot${s.inactive ? ' disabled' : ''}`, title: s.inactive ? 'Slot is not active (item has no effect)' : null }, head);
+  const card = h('div', { class: `items-slot${s.inactive ? ' disabled' : ''}`, title: s.inactive ? 'Slot is not active (item has no effect)' : null,
+    'data-slot': s.slot, 'data-item-id': it ? it.id : null }, head);
   if (!it) {
     card.append(h('div', { class: 'muted', text: 'Empty' }));
     return card;
   }
+  const open = ui.impactOpen.has(s.slot);
+  const toggle = (set) => { if (set.has(s.slot)) set.delete(s.slot); else set.add(s.slot); card.replaceWith(slotCard(s)); };
   head.append(h('span', { class: 'items-slot-btns' },
+    h('button', { text: 'Impact', class: open ? 'active' : null, title: 'What the build loses if this item is removed',
+      onclick: () => toggle(ui.impactOpen) }),
     h('button', { text: 'Edit', title: 'Edit item text', onclick: () => openEditor(it) }),
     h('button', { text: 'Unequip', onclick: () => act('unequip', { slot: s.slot }) }),
     h('button', { text: 'Delete', title: 'Remove the item from the build', onclick: () => act('deleteItem', { id: it.id }) })));
   card.append(h('div', { class: `items-name rarity-${it.rarity}`, text: it.title || it.name }));
   if (it.title) card.append(h('div', { class: 'muted items-base', text: it.baseName }));
+  if (open) {
+    card.append(impactBox(ui.impactCache, `${s.slot}|${it.id}|${it.name}`, lastState.rev, () => api('removalImpact', { slot: s.slot }),
+      ui.impactMore.has(s.slot), () => toggle(ui.impactMore)));
+  }
   if (it.lines.length) card.append(h('div', { class: 'items-mods' }, it.lines.map(modLineEl)));
   return card;
 }
@@ -273,7 +344,7 @@ function renderUnequipped(st) {
         if (slot) act('equipExisting', { id: it.id, slot });
       },
     }, h('option', { value: '', text: 'Equip to…' }), st.slots.map((s) => h('option', { value: s.slot, text: slotLabel(s) })));
-    return h('div', { class: 'items-unequipped-row' },
+    return h('div', { class: 'items-unequipped-row', 'data-item-id': it.id },
       h('span', { class: `rarity-${it.rarity} grow`, text: it.name }),
       h('span', { class: 'muted', text: it.type }),
       sel,
@@ -305,6 +376,7 @@ export function renderItems(el, state) {
   if (!ui || !el.contains(ui.root)) buildSkeleton(el);
   lastState = state;
 
+  pruneImpactCache(ui.impactCache, state.rev);
   const scroll = [el.scrollTop, ui.left.scrollTop];
   renderSetBar(st);
   ui.grid.replaceChildren(...st.slots.map(slotCard));
@@ -318,3 +390,13 @@ export function renderItems(el, state) {
   checkEditor(byId);
   if (ui.lastCompare && ui.lastCompare.renderedRev !== state.rev) renderCompare();
 }
+
+// Focus contract (app.js): {kind:'item', id} or {kind:'slot', slot} -> scroll to the card / unequipped row and flash it.
+window.addEventListener('pob:focused', (e) => {
+  const d = e.detail || {};
+  if (!ui || (d.kind !== 'item' && d.kind !== 'slot')) return;
+  const els = [...ui.left.querySelectorAll(d.kind === 'item' ? '[data-item-id]' : '[data-slot]')];
+  const want = String(d.kind === 'item' ? d.id : d.slot).toLowerCase();
+  const el = els.find((n) => (d.kind === 'item' ? n.dataset.itemId : n.dataset.slot).toLowerCase() === want);
+  if (el) flashEl(el, 'items-flash');
+});

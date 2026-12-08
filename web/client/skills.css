@@ -38,3 +38,9 @@
 .sk-new details { margin-top: 8px; }
 .sk-new summary { cursor: pointer; color: var(--muted); margin-bottom: 4px; }
 .sk-new details button { margin-top: 4px; }
+
+/* "if removed" impact (box styles: .impact in items.css) */
+.sk-gems .sk-impact-btn { padding: 0 6px; }
+.sk-impact-row td { padding-top: 0; }
+.sk-flash { animation: skFlash 1.5s ease-out; }
+@keyframes skFlash { from { background: rgba(200, 164, 90, .35); } to { background: transparent; } }

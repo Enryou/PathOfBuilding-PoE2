@@ -58,6 +58,6 @@ async function main() {
   let out;
   try { out = JSON.parse(res.body); } catch { out = res.body; }
   console.log(JSON.stringify(out, null, 2));
-  process.exit(out && out.ok ? 0 : 1);
+  process.exitCode = out && out.ok ? 0 : 1; // not process.exit(): it would cut off piped output at 64 KB
 }
 main().catch((e) => { console.error(e.message); process.exit(1); });

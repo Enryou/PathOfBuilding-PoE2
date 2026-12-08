@@ -277,7 +277,8 @@ ctx.register("setLevel", function(args)
 end, { mutates = true })
 
 ctx.register("setBuildName", function(args)
-	local name = type(args.name) == "string" and args.name:match("^%s*(.-)%s*$") or ""
+	if type(args.name) == "string" and #args.name > 1000 then error("name is too long (max 100 characters)", 0) end
+	local name = type(args.name) == "string" and ctx.trim(args.name) or ""
 	if name == "" then error("name must be a non-empty string", 0) end
 	if #name > 100 then error("name is too long (max 100 characters)", 0) end
 	if name == build.buildName then return nil, false end

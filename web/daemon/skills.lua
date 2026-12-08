@@ -94,6 +94,20 @@ local function findGem(g, ref)
 	error("no gem '" .. ref .. "' in " .. groupName(g) .. ". Gems: " .. choices(), 0)
 end
 
+-- Optional identity check for index-addressed edits: the browser sends the label/name it showed, so a
+-- click made before the previous change's refresh landed can't hit whatever now sits at that index.
+local function checkExpected(g, gem, args)
+	if (args.expectLabel ~= nil and groupName(g) ~= args.expectLabel)
+		or (gem and args.expectName ~= nil and gemName(gem) ~= args.expectName) then
+		error("the skill list changed; try again", 0)
+	end
+end
+
+-- Post-recalc index of a group/gem table: CalcSetup can remove or merge groups during recalc (CalcSetup.lua:2086-2100).
+local function indexOf(list, x)
+	for i, v in ipairs(list) do if v == x then return i end end
+end
+
 local function usableGem(gem)
 	local ge = gem.grantedEffect
 	return not ge.fromItem and not ge.fromTree and not ge.legacy and not ge.hideFromSideBar
@@ -253,7 +267,7 @@ local function pasteGroup(text)
 	for _, gem in ipairs(g.gemList) do
 		if gem.errMsg then error(gem.errMsg .. " (use the 'skillId:<SkillId> ' prefix or a more exact name)", 0) end
 	end
-	return g, #t.socketGroupList
+	return g
 end
 
 ctx.register("addGroup", function(args)
@@ -261,7 +275,7 @@ ctx.register("addGroup", function(args)
 	local g, gi
 	if args.text ~= nil then
 		if type(args.text) ~= "string" then error("'text' must be a string", 0) end
-		g, gi = pasteGroup(args.text)
+		g = pasteGroup(args.text)
 		if args.label ~= nil then g.label = tostring(args.label) end
 	else
 		if type(args.gems) ~= "table" or #args.gems == 0 then
@@ -271,10 +285,11 @@ ctx.register("addGroup", function(args)
 		for i, spec in ipairs(args.gems) do specs[i] = { parseGemSpec(spec) } end -- resolve everything before mutating
 		g = { label = args.label and tostring(args.label) or "", enabled = true, gemList = {} }
 		table.insert(t.socketGroupList, g)
-		gi = #t.socketGroupList
 		for _, s in ipairs(specs) do insertGem(g, s[1], s[2], s[3]) end
 	end
 	commit(g)
+	ctx.recalc() -- runMutation recalcs again; harmless
+	gi = indexOf(t.socketGroupList, g)
 	local names = {}
 	for _, gem in ipairs(g.gemList) do names[#names + 1] = gemName(gem) end
 	return { group = gi, gems = names }, "Added skill group " .. groupName(g) .. " (" .. table.concat(names, ", ") .. ")"
@@ -284,6 +299,7 @@ end, { mutates = true })
 ctx.register("removeGroup", function(args)
 	local t = build.skillsTab
 	local g, gi = findGroup(args.group)
+	checkExpected(g, nil, args)
 	if g.source then error(groupName(g) .. " is granted by " .. tostring(g.source) .. " and cannot be removed", 0) end
 	local name = groupName(g)
 	table.remove(t.socketGroupList, gi)
@@ -298,6 +314,7 @@ end, { mutates = true })
 ctx.register("setGroup", function(args)
 	local t = build.skillsTab
 	local g, gi = findGroup(args.group)
+	checkExpected(g, nil, args)
 	local name = groupName(g)
 	local changes = {}
 	local label = args.label
@@ -336,18 +353,20 @@ ctx.register("setGroup", function(args)
 end, { mutates = true })
 
 ctx.register("addGem", function(args)
-	local g, gi = findGroup(args.group)
+	local g = findGroup(args.group)
+	checkExpected(g, nil, args)
 	local id = resolveGemId(args.id or args.name or args.gem)
-	local j = insertGem(g, id, checkInt(args.level, "level", 1, 40), checkInt(args.quality, "quality", 0, 100))
+	local gem = g.gemList[insertGem(g, id, checkInt(args.level, "level", 1, 40), checkInt(args.quality, "quality", 0, 100))]
 	commit(g)
-	local gem = g.gemList[j]
-	return { group = gi, gem = j, name = gemName(gem), level = gem.level, quality = gem.quality },
+	ctx.recalc() -- runMutation recalcs again; harmless
+	return { group = indexOf(build.skillsTab.socketGroupList, g), gem = indexOf(g.gemList, gem), name = gemName(gem), level = gem.level, quality = gem.quality },
 		"Added " .. gemName(gem) .. " to " .. groupName(g)
 end, { mutates = true })
 
 ctx.register("removeGem", function(args)
 	local g, gi = findGroup(args.group)
 	local gem, j = findGem(g, args.gem)
+	checkExpected(g, gem, args)
 	if isLockedGem(g, j) then error(gemName(gem) .. " is granted by " .. tostring(g.source or "an item or passive") .. " and cannot be removed", 0) end
 	local name, groupLabel = gemName(gem), groupName(g)
 	table.remove(g.gemList, j)
@@ -364,17 +383,14 @@ end
 ctx.register("setGem", function(args)
 	local g, gi = findGroup(args.group)
 	local gem, j = findGem(g, args.gem)
+	checkExpected(g, gem, args)
 	if isLockedGem(g, j) then error(gemName(gem) .. " is granted by " .. tostring(g.source or "an item or passive") .. " and cannot be edited", 0) end
 	local level = checkInt(args.level, "level", 1, 40)
 	local quality = checkInt(args.quality, "quality", 0, 100)
 	local enabled = checkBool(args.enabled, "enabled")
 	local corrupted = checkBool(args.corrupted, "corrupted")
 	local corruptLevel = checkInt(args.corruptLevel, "corruptLevel", -1, 1)
-	local count
-	if args.count ~= nil then
-		count = tonumber(args.count)
-		if not count or count <= 0 then error("'count' must be a positive number", 0) end
-	end
+	local count = checkInt(args.count, "count", 1, 100)
 	local before = { level = gem.level, quality = gem.quality, enabled = gem.enabled, count = gem.count or 1, corrupt = corruptText(gem) }
 	if level then gem.level = level end
 	if quality then gem.quality = quality end
@@ -414,6 +430,53 @@ ctx.register("searchGems", function(args)
 	local support = args.support
 	if support ~= nil and type(support) ~= "boolean" then error("'support' must be true or false", 0) end
 	return searchGems(args.q and tostring(args.q) or "", support, limit)
+end)
+
+---------------------------------------------------------------- removal impact (read-only)
+
+-- Stat diff if obj[field] were false, from the misc calculator like PoB's own gem-sort tooltip
+-- (GemSelectControl.lua:61-96): CALCULATOR-mode calcs read socketGroupList live but never add/remove
+-- groups or rewrite saved fields (those are MAIN-only), so flipping the flag and restoring it leaves
+-- the build untouched. A MAIN recalc instead would rewrite mainActiveSkill, Thorns groups, displayLabel...
+local function impactWithout(obj, field, res)
+	local calcFunc, calcBase = build.calcsTab:GetMiscCalculator()
+	local old = obj[field]
+	obj[field] = false
+	local ok, out = pcall(calcFunc, {})
+	obj[field] = old
+	if not ok then error(out, 0) end
+	res.diffs, res.minion = ctx.statDiff(calcBase, out)
+	return res
+end
+
+ctx.register("gemImpact", function(args)
+	local g, gi = findGroup(args.group)
+	local gem, j = findGem(g, args.gem)
+	local res = { rev = ctx.rev, group = gi, gem = j, name = gemName(gem), diffs = {} }
+	if gem.enabled == false then
+		res.reason = "gem is disabled"
+	elseif g.enabled == false and gi ~= build.mainSocketGroup then
+		res.reason = "group is disabled"
+	elseif isLockedGem(g, j) then
+		res.reason = "granted by " .. tostring(g.source or "an item or passive") .. "; cannot be removed"
+	else
+		return impactWithout(gem, "enabled", res)
+	end
+	return res
+end)
+
+ctx.register("groupImpact", function(args)
+	local g, gi = findGroup(args.group)
+	local res = { rev = ctx.rev, group = gi, name = groupName(g), diffs = {} }
+	if gi == build.mainSocketGroup then
+		-- CalcSetup.lua:2188/2257/2387 calculate the main group even when disabled.
+		res.reason = "main skill group (always calculated); use per-gem impact instead"
+	elseif g.enabled == false then
+		res.reason = "group is disabled"
+	else
+		return impactWithout(g, "enabled", res)
+	end
+	return res
 end)
 
 ---------------------------------------------------------------- state

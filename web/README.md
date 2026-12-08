@@ -9,6 +9,8 @@ Claude (web/bin/pob)  ───────────────────�
 
 Every change, whether from you in the browser or from Claude via the CLI, is recalculated by PoB, logged with its stat deltas, undoable, and pushed live to every open page.
 
+Also: Ctrl+K search across nodes, gems, items, uniques, config and stats; a node power heatmap on the tree; "if removed" impact for every item, gem and skill group; import from a PoB code, XML, or a pobb.in / poe.ninja link.
+
 ## Run
 
 Requirements: `luajit`, `node` 18+, system `zlib`, and the Lua 5.1 build of luautf8 (Arch: `sudo pacman -S lua51-luautf8`).
@@ -26,6 +28,10 @@ web/bin/pob state
 web/bin/pob allocNode '{"id": 6789}'
 web/bin/pob eval 'return build.calcsTab.mainOutput.TotalDPS'
 web/bin/pob eval --mut --label "test" '<lua that changes the build>'
+web/bin/pob search '{"q": "life"}'
+web/bin/pob nodePower '{"stat": "dps"}'          # chunked: pass back cursor + rev until done
+web/bin/pob removalImpact '{"slot": "Ring 1"}'   # also gemImpact {group,gem}, groupImpact {group}
+web/bin/pob importCode '{"code": "https://pobb.in/<id>"}'
 ```
 
 `pob` reads `web/.state/token.json` (written by the server, mode 0600) and uses the admin token, so its changes show as "Claude" in the change log.
@@ -38,11 +44,12 @@ web/bin/pob eval --mut --label "test" '<lua that changes the build>'
 - `eval` (arbitrary Lua) needs the admin token, which never reaches the page.
 - Untrusted text from builds (item names, mods) is only inserted with `textContent`; a strict CSP blocks inline scripts.
 - Imported build codes are size-capped before and after decompression.
+- Link import makes the server's only outbound requests: GETs to `pobb.in` and `poe.ninja`, built from constants plus a strictly validated id (no client-controlled URL, no redirects followed, 10 s timeout, 2 MB cap, no cookies).
 
 ## Layout
 
 - `daemon/pobd.lua`: boots PoB headless (mirrors `src/HeadlessWrapper.lua`), command loop, snapshot-based undo, autosave to `.state/current.xml`.
-- `daemon/{stats,tree,skills,items,config,buildio}.lua`: commands and state per subsystem.
+- `daemon/{stats,tree,skills,items,config,buildio,search}.lua`: commands and state per subsystem.
 - `server/server.js`: no dependencies; spawns and restarts the daemon, serves the client, auth, events.
 - `client/`: plain ES modules, no build step.
 

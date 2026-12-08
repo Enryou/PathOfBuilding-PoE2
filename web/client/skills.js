@@ -2,6 +2,7 @@
 // The whole tab is rebuilt on every state refresh, so UI state that must survive a rebuild
 // (focus/caret, uncommitted text, open autocomplete, paste box) lives in `ui` or is carried over in renderSkills.
 import { h, api, act, refresh } from './app.js';
+import { impactBox, pruneImpactCache, flashEl } from './items.js';
 
 const WEAPON_SETS = ['Both', 'Set 1', 'Set 2'];
 
@@ -11,10 +12,23 @@ const ui = {
   pasteError: '',
   // Autocomplete: only one picker can be open; `key` is its input's data-key.
   ac: { key: null, results: [], sel: -1, seq: 0, timer: null, els: null },
+  // "if removed" impact boxes, keyed by impactKey()
+  impactOpen: new Set(),
+  impactMore: new Set(),
+  impactCache: new Map(),
 };
 let rendering = false;
+let lastEl = null, lastState = null; // to re-render after an impact toggle
+// Groups (by impactKey) with a mutation in flight. Commands address groups/gems by index, so their buttons,
+// checkboxes and select stay disabled until a state newer than the click lands (a second quick click would
+// otherwise hit whatever shifted into that index); the daemon also rejects a stale target via expectLabel/expectName.
+const busy = new Map(); // key -> { rev, done }
 
 export function renderSkills(el, state) {
+  lastEl = el;
+  lastState = state;
+  pruneImpactCache(ui.impactCache, state.rev);
+  for (const [key, b] of busy) if (b.done && state.rev > b.rev) busy.delete(key);
   const focused = captureFocus(el);
   const scroll = el.scrollTop;
   rendering = true;
@@ -36,30 +50,77 @@ function build(state) {
   return out;
 }
 
+// ---------------------------------------------------------------- removal impact
+// Keys include the name so an index shift (gem/group removed) doesn't carry the open box to another gem.
+function impactKey(g, gem) {
+  return gem ? `gem:${g.index}:${gem.index}:${gem.name}` : `group:${g.index}:${g.displayLabel}`;
+}
+
+function toggleSet(set, key) {
+  if (set.has(key)) set.delete(key); else set.add(key);
+  renderSkills(lastEl, lastState);
+}
+
+function impactButton(key, text, attrs) {
+  return h('button', { class: `sk-impact-btn${ui.impactOpen.has(key) ? ' active' : ''}`, text, onclick: () => toggleSet(ui.impactOpen, key), ...attrs });
+}
+
+function impactFor(key, cmd, args) {
+  return impactBox(ui.impactCache, key, lastState.rev, () => api(cmd, args), ui.impactMore.has(key), () => toggleSet(ui.impactMore, key));
+}
+
+// ---------------------------------------------------------------- mutations
+// Runs an index-addressed command for group g, sending the label shown so the daemon can refuse a shifted target.
+// Removing a group shifts every later group's index, so that locks the whole tab.
+async function mutate(g, cmd, args) {
+  const all = cmd === 'removeGroup';
+  const keys = all ? lastState.skills.groups.map((x) => impactKey(x)) : [impactKey(g)];
+  const entry = { rev: lastState.rev, done: false };
+  for (const key of keys) busy.set(key, entry);
+  const scope = all ? lastEl : lastEl.querySelector(`.sk-group[data-group="${g.index}"]`);
+  scope?.querySelectorAll('.sk-mut').forEach((n) => { n.disabled = true; });
+  const res = await act(cmd, { ...args, expectLabel: g.displayLabel });
+  entry.done = true;
+  // act() returns undefined on error and on "nothing changed" (no change event follows): re-render from the real state.
+  // Otherwise the refresh may already have landed (its render kept these entries because the call wasn't done yet).
+  if (res === undefined || lastState.rev > entry.rev) {
+    let mine = false;
+    for (const key of keys) if (busy.get(key) === entry) { busy.delete(key); mine = true; }
+    if (res === undefined) refresh();
+    else if (mine) renderSkills(lastEl, lastState);
+  }
+  return res;
+}
+
 // ---------------------------------------------------------------- group card
 function groupCard(g) {
   const k = `g${g.index}`;
-  const label = editInput(`${k}.label`, g.label, { class: 'sk-label', placeholder: g.displayLabel, title: 'Group label (blank = gem names)' },
-    (text) => resyncOnNoChange(act('setGroup', { group: g.index, label: text })));
+  const off = busy.has(impactKey(g));
+  const label = editInput(`${k}.label`, g.label, { class: 'sk-label', placeholder: g.displayLabel, title: 'Group label (blank = gem names)', 'data-ident': g.displayLabel },
+    (text) => mutate(g, 'setGroup', { group: g.index, label: text }));
 
   const weaponSet = h('select', {
+    class: 'sk-mut',
     title: g.weaponSetLocked ? 'Fixed by the item or Spirit reservation' : 'Weapon set',
-    disabled: g.weaponSetLocked,
-    onchange: (e) => resyncOnNoChange(act('setGroup', { group: g.index, weaponSet: e.target.value })),
+    disabled: g.weaponSetLocked || off,
+    onchange: (e) => mutate(g, 'setGroup', { group: g.index, weaponSet: e.target.value }),
   }, WEAPON_SETS.map((s) => h('option', { value: s, text: s, selected: s === g.weaponSet })));
 
   const header = h('div', { class: 'row sk-head' },
     label,
-    checkbox('Enabled', g.enabled, (v) => act('setGroup', { group: g.index, enabled: v })),
-    checkbox('Full DPS', g.includeInFullDPS, (v) => act('setGroup', { group: g.index, includeInFullDPS: v })),
+    checkbox('Enabled', g.enabled, off, (v) => mutate(g, 'setGroup', { group: g.index, enabled: v })),
+    checkbox('Full DPS', g.includeInFullDPS, off, (v) => mutate(g, 'setGroup', { group: g.index, includeInFullDPS: v })),
     weaponSet,
+    impactButton(impactKey(g), 'Impact', g.isMain
+      ? { disabled: true, title: 'The main skill group is always calculated, even when disabled: use the per-gem Δ buttons' }
+      : { title: 'What the build loses if this group is disabled' }),
     g.isMain
       ? h('span', { class: 'sk-main', text: 'Main', title: 'Main skill group' })
-      : h('button', { text: 'Set main', onclick: () => act('setMainSkill', { group: g.index }) }),
+      : h('button', { class: 'sk-mut', text: 'Set main', disabled: off, onclick: () => mutate(g, 'setMainSkill', { group: g.index }) }),
     h('button', {
-      class: 'sk-del', text: 'Delete', disabled: g.generated,
+      class: 'sk-del sk-mut', text: 'Delete', disabled: g.generated || off,
       title: g.generated ? `Granted by ${g.source}; cannot be deleted` : 'Delete this group',
-      onclick: () => act('removeGroup', { group: g.index }),
+      onclick: () => mutate(g, 'removeGroup', { group: g.index }),
     }));
 
   const info = [];
@@ -67,12 +128,14 @@ function groupCard(g) {
   const skills = g.activeSkills.join(', ');
   if (skills && skills !== g.displayLabel) info.push(h('span', { class: 'muted', text: `Skills: ${skills}` }));
 
-  return h('div', { class: `card sk-group${g.enabled ? '' : ' sk-off'}${g.isMain ? ' sk-is-main' : ''}` },
+  const gk = impactKey(g);
+  return h('div', { class: `card sk-group${g.enabled ? '' : ' sk-off'}${g.isMain ? ' sk-is-main' : ''}`, 'data-group': g.index },
     header,
     info.length ? h('div', { class: 'row sk-info' }, info) : null,
+    ui.impactOpen.has(gk) && !g.isMain ? impactFor(gk, 'groupImpact', { group: g.index }) : null,
     gemTable(g),
     h('div', { class: 'sk-add' },
-      gemPicker(`${k}.add`, 'Add gem…', undefined, (gem) => act('addGem', { group: g.index, ...gemRef(gem) }))));
+      gemPicker(`${k}.add`, 'Add gem…', undefined, (gem) => mutate(g, 'addGem', { group: g.index, ...gemRef(gem) }), g.displayLabel)));
 }
 
 function gemTable(g) {
@@ -80,33 +143,42 @@ function gemTable(g) {
   return h('table', { class: 'sk-gems' },
     h('thead', null, h('tr', null,
       h('th'), h('th', { text: 'Gem' }), h('th', { text: 'Level' }), h('th', { text: 'Quality' }),
-      h('th', { text: 'On' }), h('th', { text: 'Count' }), h('th'))),
-    h('tbody', null, g.gems.map((gem) => gemRow(g, gem))));
+      h('th', { text: 'On' }), h('th', { text: 'Count' }), h('th'), h('th'))),
+    h('tbody', null, g.gems.flatMap((gem) => {
+      const key = impactKey(g, gem);
+      const row = gemRow(g, gem, key);
+      if (!ui.impactOpen.has(key)) return [row];
+      return [row, h('tr', { class: 'sk-impact-row' }, h('td'), h('td', { colspan: 7 }, impactFor(key, 'gemImpact', { group: g.index, gem: gem.index })))];
+    })));
 }
 
-function gemRow(g, gem) {
+function gemRow(g, gem, impactKeyStr) {
   const k = `g${g.index}.gem${gem.index}`;
-  const ref = { group: g.index, gem: gem.index };
+  const ref = { group: g.index, gem: gem.index, expectName: gem.name };
+  const ident = `${g.displayLabel}\n${gem.name}`; // see restoreFocus
+  const off = busy.has(impactKey(g));
+  const set = (args) => mutate(g, 'setGem', { ...ref, ...args });
   const extra = [];
   if (gem.support) extra.push(h('span', { class: 'sk-tag', text: 'support' }));
   if (gem.spirit) extra.push(h('span', { class: 'sk-tag', text: `${gem.spirit} spirit` }));
   if (gem.corrupted) extra.push(h('span', { class: 'sk-tag sk-corrupt', text: gem.corruptLevel ? `corrupted ${gem.corruptLevel > 0 ? '+' : ''}${gem.corruptLevel}` : 'corrupted' }));
-  return h('tr', { class: `${gem.enabled ? '' : 'sk-gem-off'}${gem.support ? ' sk-support' : ''}` },
+  return h('tr', { class: `${gem.enabled ? '' : 'sk-gem-off'}${gem.support ? ' sk-support' : ''}`, 'data-group': g.index, 'data-gem': gem.index },
     h('td', null, h('span', { class: 'sk-dot', style: { backgroundColor: gem.color } })),
     h('td', { class: 'sk-name' },
       h('span', { text: gem.name, style: { color: gem.color } }), ...extra,
       gem.errMsg ? h('div', { class: 'error sk-err', text: gem.errMsg }) : null),
-    h('td', null, numInput(`${k}.level`, gem.level, gem.locked, (v) => act('setGem', { ...ref, level: v }))),
-    h('td', null, numInput(`${k}.quality`, gem.quality, gem.locked, (v) => act('setGem', { ...ref, quality: v }))),
+    h('td', null, numInput(`${k}.level`, ident, gem.level, gem.locked, (v) => set({ level: v }))),
+    h('td', null, numInput(`${k}.quality`, ident, gem.quality, gem.locked, (v) => set({ quality: v }))),
     h('td', null, h('input', {
-      type: 'checkbox', checked: gem.enabled, disabled: gem.locked, title: 'Enabled',
-      onchange: (e) => resyncOnNoChange(act('setGem', { ...ref, enabled: e.target.checked })),
+      type: 'checkbox', class: 'sk-mut', checked: gem.enabled, disabled: gem.locked || off, title: 'Enabled',
+      onchange: (e) => set({ enabled: e.target.checked }),
     })),
-    h('td', null, gem.count > 1 ? numInput(`${k}.count`, gem.count, gem.locked, (v) => act('setGem', { ...ref, count: v })) : null),
+    h('td', null, gem.count > 1 ? numInput(`${k}.count`, ident, gem.count, gem.locked, (v) => set({ count: v })) : null),
+    h('td', null, impactButton(impactKeyStr, 'Δ', { title: 'What the build loses if this gem is disabled' })),
     h('td', null, h('button', {
-      class: 'sk-x', text: '×', disabled: gem.locked,
+      class: 'sk-x sk-mut', text: '×', disabled: gem.locked || off,
       title: gem.locked ? `Granted by ${g.source}` : 'Remove gem',
-      onclick: () => act('removeGem', ref),
+      onclick: () => mutate(g, 'removeGem', ref),
     })));
 }
 
@@ -143,16 +215,10 @@ async function addPastedGroup() {
 }
 
 // ---------------------------------------------------------------- inputs
-function checkbox(text, checked, onToggle) {
+function checkbox(text, checked, disabled, onToggle) {
   return h('label', { class: 'sk-check' },
-    h('input', { type: 'checkbox', checked, onchange: (e) => resyncOnNoChange(onToggle(e.target.checked)) }),
+    h('input', { type: 'checkbox', class: 'sk-mut', checked, disabled, onchange: (e) => onToggle(e.target.checked) }),
     text);
-}
-
-// act() returns undefined both on error and when the daemon reports "nothing changed" (no change event follows),
-// so re-render from the real state in either case.
-async function resyncOnNoChange(promise) {
-  if ((await promise) === undefined) refresh();
 }
 
 // Text input that commits on change, Enter or blur, and only if the user edited it. After a re-render the
@@ -176,11 +242,11 @@ function commitIfDirty(input, onCommit) {
 }
 
 // Not type=number: setSelectionRange throws on those, which would break caret restore.
-function numInput(key, value, disabled, onCommit) {
-  const input = editInput(key, value, { inputmode: 'numeric', class: 'sk-num', disabled }, (text) => {
+function numInput(key, ident, value, disabled, onCommit) {
+  const input = editInput(key, value, { inputmode: 'numeric', class: 'sk-num', disabled, 'data-ident': ident }, (text) => {
     const v = Number(text.trim());
     if (text.trim() === '' || !Number.isFinite(v)) { input.value = String(value); return; }
-    if (v !== value) resyncOnNoChange(onCommit(v));
+    if (v !== value) onCommit(v);
   });
   return input;
 }
@@ -190,14 +256,18 @@ function captureFocus(el) {
   if (!a || !el.contains(a) || !a.dataset.key) return null;
   let start = null, end = null;
   try { start = a.selectionStart; end = a.selectionEnd; } catch { /* not a text control */ }
-  return { key: a.dataset.key, value: a.value, dirty: a.dataset.dirty === '1', start, end };
+  return { key: a.dataset.key, ident: a.dataset.ident, value: a.value, dirty: a.dataset.dirty === '1', start, end };
 }
 
+// data-key is index-based (so focus survives a rename); data-ident names the group/gem it edits. If another gem
+// or group moved into that index, its input keeps focus but not the text typed for the old one.
 function restoreFocus(el, f) {
   if (!f) return;
   const n = el.querySelector(`[data-key="${CSS.escape(f.key)}"]`);
+  const same = n && n.dataset.ident === f.ident;
+  if (!same && ui.ac.key === f.key) closeAc(); // its results would add to whichever group now has that index
   if (!n || n.disabled) return;
-  if (f.dirty) { n.value = f.value; n.dataset.dirty = '1'; } // keep what the user is typing
+  if (f.dirty && same) { n.value = f.value; n.dataset.dirty = '1'; } // keep what the user is typing
   n.focus({ preventScroll: true });
   if (f.start !== null) { try { n.setSelectionRange(f.start, f.end); } catch { /* ignore */ } }
 }
@@ -206,8 +276,8 @@ function restoreFocus(el, f) {
 function gemRef(gem) { return gem.id ? { id: gem.id } : { name: gem.name }; }
 
 // `support`: undefined = all gems, false = active gems only.
-function gemPicker(key, placeholder, support, onPick) {
-  const input = h('input', { type: 'text', class: 'sk-ac-input', 'data-key': key, placeholder, autocomplete: 'off' });
+function gemPicker(key, placeholder, support, onPick, ident) {
+  const input = h('input', { type: 'text', class: 'sk-ac-input', 'data-key': key, 'data-ident': ident, placeholder, autocomplete: 'off' });
   input.spellcheck = false;
   const list = h('ul', { class: 'sk-ac-list', role: 'listbox', hidden: true });
   const els = { key, input, list, support, onPick };
@@ -292,3 +362,24 @@ function drawAcList() {
   const sel = els.list.children[ac.sel];
   if (sel) sel.scrollIntoView({ block: 'nearest' });
 }
+
+// ---------------------------------------------------------------- focus contract (app.js)
+// {kind:'group', group} / {kind:'gem', group, gem}: scroll to the group card / gem row and flash it.
+// group and gem are indexes; a name or label is matched too.
+function matches(want, index, name) {
+  return String(want) === String(index) || (typeof want === 'string' && want.toLowerCase() === String(name).toLowerCase());
+}
+window.addEventListener('pob:focused', (e) => {
+  const d = e.detail || {};
+  if ((d.kind !== 'gem' && d.kind !== 'group') || !lastEl || !lastState?.skills) return;
+  const g = lastState.skills.groups.find((x) => matches(d.group, x.index, x.displayLabel));
+  if (!g) return;
+  let sel = `.sk-group[data-group="${g.index}"]`;
+  if (d.kind === 'gem') {
+    const gem = g.gems.find((x) => matches(d.gem, x.index, x.name));
+    if (!gem) return;
+    sel = `tr[data-group="${g.index}"][data-gem="${gem.index}"]`;
+  }
+  const el = lastEl.querySelector(sel);
+  if (el) flashEl(el, 'sk-flash');
+});

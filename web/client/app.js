@@ -4,6 +4,7 @@ import { initTree, renderTree } from './tree.js';
 import { renderSkills } from './skills.js';
 import { renderItems } from './items.js';
 import { renderConfig } from './config.js';
+import './palette.js';
 
 // ---------------------------------------------------------------- token
 function readToken() {
@@ -76,12 +77,20 @@ export function fmtDelta(d) {
 }
 
 // ---------------------------------------------------------------- api
+const API_TIMEOUT_MS = 90000; // the server gives up on a stuck engine after 60 s
 export async function api(cmd, args = {}) {
-  const res = await fetch('/api/cmd', {
-    method: 'POST',
-    headers: { 'Content-Type': 'application/json', 'X-PoB-Token': TOKEN || '' },
-    body: JSON.stringify({ cmd, args }),
-  });
+  let res;
+  try {
+    res = await fetch('/api/cmd', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', 'X-PoB-Token': TOKEN || '' },
+      body: JSON.stringify({ cmd, args }),
+      signal: AbortSignal.timeout(API_TIMEOUT_MS),
+    });
+  } catch (e) {
+    if (e.name === 'TimeoutError') throw new Error(`no answer from the server within ${API_TIMEOUT_MS / 1000} s`);
+    throw new Error(`server unreachable (${e.message})`);
+  }
   let body;
   try { body = await res.json(); } catch { throw new Error(`HTTP ${res.status}`); }
   if (!body.ok) throw new Error(body.error || `HTTP ${res.status}`);
@@ -144,15 +153,25 @@ function renderActiveTab() {
   else if (activeTab === 'items') renderItems(el, s);
   else if (activeTab === 'config') renderConfig(el, s);
 }
-for (const btn of document.querySelectorAll('#tabs button')) {
-  btn.addEventListener('click', () => {
-    activeTab = btn.dataset.tab;
-    for (const b of document.querySelectorAll('#tabs button')) b.classList.toggle('active', b === btn);
-    for (const t of document.querySelectorAll('.tab')) t.classList.toggle('active', t.id === `tab-${activeTab}`);
-    if (activeTab === 'tree') renderTree(store.state, null);
-    renderActiveTab();
-  });
+export function showTab(name) {
+  activeTab = name;
+  for (const b of document.querySelectorAll('#tabs button')) b.classList.toggle('active', b.dataset.tab === name);
+  for (const t of document.querySelectorAll('.tab')) t.classList.toggle('active', t.id === `tab-${activeTab}`);
+  if (activeTab === 'tree') renderTree(store.state, null);
+  renderActiveTab();
 }
+for (const btn of document.querySelectorAll('#tabs button')) {
+  btn.addEventListener('click', () => showTab(btn.dataset.tab));
+}
+
+// Focus requests (e.g. from the Ctrl+K palette): window 'pob:focus' {kind, ...}.
+// We switch to the owning tab and render it, then re-dispatch as 'pob:focused' for the panel to scroll/highlight.
+const FOCUS_TAB = { node: 'tree', gem: 'skills', group: 'skills', item: 'items', slot: 'items', config: 'config' };
+window.addEventListener('pob:focus', (e) => {
+  const tab = FOCUS_TAB[e.detail?.kind];
+  if (tab) showTab(tab);
+  requestAnimationFrame(() => window.dispatchEvent(new CustomEvent('pob:focused', { detail: e.detail })));
+});
 
 // ---------------------------------------------------------------- top bar
 function renderTopbar(s) {
@@ -206,7 +225,7 @@ document.addEventListener('keydown', (e) => {
 const dlg = document.getElementById('ioDialog');
 document.getElementById('importBtn').addEventListener('click', () => {
   dlg.dataset.mode = 'import';
-  document.getElementById('ioTitle').textContent = 'Import build (PoB code or XML)';
+  document.getElementById('ioTitle').textContent = 'Import build (PoB code, XML, or a pobb.in / poe.ninja link)';
   document.getElementById('ioText').value = '';
   document.getElementById('ioError').textContent = '';
   document.getElementById('ioOk').hidden = false;
@@ -226,7 +245,8 @@ document.getElementById('exportBtn').addEventListener('click', async () => {
 document.getElementById('ioOk').addEventListener('click', async (e) => {
   if (dlg.dataset.mode !== 'import') return;
   e.preventDefault();
-  const text = document.getElementById('ioText').value.trim();
+  let text = document.getElementById('ioText').value.trim();
+  if (/^(pobb\.in|poe\.ninja)\//i.test(text)) text = `https://${text}`; // pasted without the scheme
   try {
     await api('importCode', { code: text });
     dlg.close();
@@ -292,6 +312,19 @@ function addChange(ch) {
 
 // ---------------------------------------------------------------- events
 const conn = document.getElementById('conn');
+// Engine (daemon) status from the server's 'daemon' event. Servers that never send it leave the pill at 'live'.
+const DAEMON_PILL = {
+  ready: ['live', 'pill ok'],
+  starting: ['engine starting…', 'pill bad'],
+  restarting: ['engine restarting…', 'pill bad'],
+  dead: ['engine stopped: restart the server', 'pill bad'],
+};
+function showDaemonStatus(status) {
+  const p = DAEMON_PILL[status];
+  if (!p) return;
+  conn.textContent = p[0]; conn.className = p[1];
+  if (status === 'dead') toast('The build engine stopped and was not restarted; restart the server.', true);
+}
 async function listen() {
   for (;;) {
     try {
@@ -320,6 +353,8 @@ async function listen() {
             store.lastChange = ch;
             addChange(ch);
             refresh();
+          } else if (ev === 'daemon' && data) {
+            showDaemonStatus(JSON.parse(data).status);
           }
         }
       }
