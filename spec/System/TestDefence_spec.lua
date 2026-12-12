@@ -946,4 +946,84 @@ describe("TestDefence", function()
 			assert.are.equals(baseMaxHit, build.calcsTab.calcsOutput.PhysicalMaximumHitTaken)
 		end)
 	end)
+
+	it("counts equipped items with a resistance modifier", function()
+		local function equip(slotName, raw)
+			build.itemsTab:CreateDisplayItemFromRaw(raw)
+			local item = build.itemsTab.displayItem
+			build.itemsTab:AddDisplayItem()
+			build.itemsTab.slots[slotName]:SetSelItemId(item.id)
+		end
+		equip("Ring 1", "Rarity: Rare\nLightning Ring\nTopaz Ring\nImplicits: 0\n+30% to Lightning Resistance")
+		equip("Amulet", "Rarity: Rare\nAll Res Amulet\nJade Amulet\nImplicits: 0\n+10% to all Elemental Resistances")
+		equip("Body Armour", "Rarity: Rare\nChaos Body\nRusted Cuirass\nImplicits: 0\n+13% to Chaos Resistance")
+		runCallback("OnFrame")
+		local baseFire = build.calcsTab.mainOutput.FireResist
+		local baseCold = build.calcsTab.mainOutput.ColdResist
+
+		equip("Ring 2", "Rarity: Rare\nFire Cold Ring\nGold Ring\nImplicits: 0\n+7% to Fire and Cold Resistances per Equipped Item with a Lightning Resistance Modifier")
+		runCallback("OnFrame")
+		-- The lightning ring and the all-res amulet count; the chaos body armour and the ring itself do not
+		assert.are.equals(baseFire + 14, build.calcsTab.mainOutput.FireResist)
+		assert.are.equals(baseCold + 14, build.calcsTab.mainOutput.ColdResist)
+	end)
+
+	describe("energy shield added to defensive thresholds", function()
+		it("parses adding a percentage of maximum Energy Shield to Stun, Ailment, and Freeze Thresholds", function()
+			local cases = {
+				{ "Add 8% of maximum Energy Shield to your Stun Threshold", "StunThreshold", 8 },
+				{ "Add 12% of maximum Energy Shield to your Ailment Threshold", "AilmentThreshold", 12 },
+				{ "Add 50% of maximum Energy Shield to your Freeze Threshold", "FreezeThreshold", 50 },
+			}
+			for _, case in ipairs(cases) do
+				local mods, extra = modLib.parseMod(case[1])
+				assert.is_nil(extra)
+				assert.are.equals(1, #mods)
+				assert.are.equals(case[2], mods[1].name)
+				assert.are.equals("BASE", mods[1].type)
+				assert.are.equals(1, mods[1].value)
+				assert.are.same({ type = "PercentStat", stat = "EnergyShield", percent = case[3] }, mods[1][1])
+			end
+		end)
+
+		it("adds percentages of maximum Energy Shield to Stun, Ailment, and Freeze Thresholds", function()
+			build.configTab.input.customMods = "+1000 to maximum Energy Shield"
+			build.configTab:BuildModList()
+			runCallback("OnFrame")
+
+			local baseOutput = build.calcsTab.calcsOutput
+			local baseStun = baseOutput.StunThreshold
+			local baseAilment = baseOutput.AilmentThreshold
+			assert.are.equals(1000, baseOutput.EnergyShield)
+			assert.are.equals(0, build.calcsTab.calcsEnv.player.modDB:Sum("BASE", nil, "FreezeThreshold"))
+
+			build.configTab.input.customMods = "\z
+				+1000 to maximum Energy Shield\n\z
+				Add 8% of maximum Energy Shield to your Stun Threshold\n\z
+				Add 12% of maximum Energy Shield to your Stun Threshold\n\z
+				Add 8% of maximum Energy Shield to your Ailment Threshold\n\z
+				Add 12% of maximum Energy Shield to your Ailment Threshold\n\z
+				Add 15% of maximum Energy Shield to your Freeze Threshold\n\z
+				Add 50% of maximum Energy Shield to your Freeze Threshold\n\z
+			"
+			build.configTab:BuildModList()
+			runCallback("OnFrame")
+
+			local output = build.calcsTab.calcsOutput
+			assert.are.equals(baseStun + 200, output.StunThreshold)
+			assert.are.equals(baseAilment + 200, output.AilmentThreshold)
+			assert.are.equals(650, build.calcsTab.calcsEnv.player.modDB:Sum("BASE", nil, "FreezeThreshold"))
+
+			build.configTab.input.customMods = build.configTab.input.customMods .. "\z
+				100% increased Stun Threshold\n\z
+				100% increased Ailment Threshold\n\z
+			"
+			build.configTab:BuildModList()
+			runCallback("OnFrame")
+
+			output = build.calcsTab.calcsOutput
+			assert.are.equals((baseStun + 200) * 2, output.StunThreshold)
+			assert.are.equals((baseAilment + 200) * 2, output.AilmentThreshold)
+		end)
+	end)
 end)
