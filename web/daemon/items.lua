@@ -99,7 +99,8 @@ local function parseRaw(raw)
 	local note
 	if not ("\n" .. raw):match("\n%s*Rarity:") then
 		local first = raw:match("^%s*([^\r\n]*%S)")
-		if data.itemBases[first] then
+		-- data.itemBases is keyed by metadata path since the 1.0 export; look bases up by display name.
+		if data.getItemBase(first) then
 			raw = "Rarity: RARE\nNew Item\n" .. raw
 			note = "no Rarity line: parsed as a rare"
 		end
@@ -459,13 +460,14 @@ ctx.register("searchBases", function(args)
 	local q = type(args.q) == "string" and args.q:lower() or ""
 	local limit = tonumber(args.limit) or 25
 	local names = {}
-	for name, base in pairs(data.itemBases) do
-		if not base.hidden and name:lower():find(q, 1, true) then names[#names + 1] = name end
+	-- Each list is sorted best default first, non-hidden before hidden (Modules/Data.lua).
+	for name, list in pairs(data.itemBasesByName) do
+		if not list[1].hidden and name:lower():find(q, 1, true) then names[#names + 1] = name end
 	end
 	table.sort(names)
 	local res = {}
 	for i = 1, math.min(#names, limit) do
-		local base = data.itemBases[names[i]]
+		local base = data.itemBasesByName[names[i]][1]
 		res[i] = { name = names[i], type = base.type, subType = base.subType, levelReq = base.req and base.req.level }
 	end
 	return res
