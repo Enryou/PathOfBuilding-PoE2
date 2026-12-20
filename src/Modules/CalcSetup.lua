@@ -391,14 +391,14 @@ function calcs.buildModListForNode(env, node, reuse, incSmallPassiveSkill, inclu
 	end
 
 	-- Apply Inc Node scaling from Hulking Form
-	if (incSmallPassiveSkill + localSmallIncEffect) > 0 and node.type == "Normal" and not node.isAttribute and not node.ascendancyName then
+	if (incSmallPassiveSkill + localSmallIncEffect) > 0 and node.type == "Normal" and not node.isQuestReward and not node.isAttribute and not node.ascendancyName then
 		local scale = 1 + (incSmallPassiveSkill + localSmallIncEffect) / 100
 		local scaledList = new("ModList"):ModList()
 		scaledList:ScaleAddList(modList, scale)
 		modList = scaledList
 	end
 
-	if localNotableIncEffect > 0 and node.type == "Notable" and not node.isAttribute and not node.ascendancyName then
+	if localNotableIncEffect > 0 and node.type == "Notable" and not node.isQuestReward and not node.isAttribute and not node.ascendancyName then
 		local scale = 1 + localNotableIncEffect / 100
 		local scaledList = new("ModList"):ModList()
 		scaledList:ScaleAddList(modList, scale)
@@ -505,6 +505,7 @@ function wipeEnv(env, accelerate)
 		wipeTable(env.grantedSkillsItems)
 		wipeTable(env.flasks)
 		wipeTable(env.charms)
+		wipeTable(env.equippedCharms)
 
 		-- Special / Unique Items that have their own ModDB()
 		if env.talismanModList then
@@ -584,7 +585,7 @@ local function addBestSupport(supportEffect, appliedSupportList, mode)
 	local add = true
 	for index, otherSupport in ipairs(appliedSupportList) do
 		-- Check if there's another better support already present
-		if supportEffect.grantedEffect == otherSupport.grantedEffect then
+		if supportEffect.grantedEffect.id == otherSupport.grantedEffect.id then
 			add = false
 			if supportEffect.level > otherSupport.level or (supportEffect.level == otherSupport.level and supportEffect.quality > otherSupport.quality) then
 				if mode == "MAIN" then
@@ -808,7 +809,7 @@ local grantedSkillGroupStateFields = { "label", "enabled", "includeInFullDPS", "
 local function isGrantedSkillGroupCustomized(build, group)
 	local sourceSlot = (group.sourceItem or group.source == "Default Attack") and group.slot and build.itemsTab.slots[group.slot]
 	return #group.gemList > 1 or group.label and group.label:match("%S") or group.enabled == false
-		or group.includeInFullDPS or group.groupCount and group.groupCount ~= 1
+		or group.includeInFullDPS or group.groupCount ~= nil
 		or not (sourceSlot and sourceSlot.weaponSet) and (group.set1 == false or group.set2 == false or group.set3 == false)
 		or group.mainActiveSkill and group.mainActiveSkill ~= 1 or group.mainActiveSkillCalcs and group.mainActiveSkillCalcs ~= 1
 end
@@ -913,6 +914,7 @@ function calcs.initEnv(build, mode, override, specEnv)
 		env.itemWarnings = { }
 		env.flasks = { }
 		env.charms = { }
+		env.equippedCharms = { }
 
 		-- tree based
 		env.grantedPassives = { }
@@ -992,8 +994,9 @@ function calcs.initEnv(build, mode, override, specEnv)
 		modDB:NewMod("Multiplier:DemonFlameMaximum", "BASE", 10, "Base")
 		modDB:NewMod("Damage", "INC", data.characterConstants["damage_+%_per_10_rampage_stacks"], "Base", { type = "Multiplier", var = "Rampage", limit = data.characterConstants["max_rampage_stacks"] / 20, div = 20 })
 		modDB:NewMod("MovementSpeed", "INC", data.characterConstants["movement_velocity_+%_per_10_rampage_stacks"], "Base", { type = "Multiplier", var = "Rampage", limit = data.characterConstants["max_rampage_stacks"] / 20, div = 20 })
-		modDB:NewMod("Speed", "INC", 5, "Base", ModFlag.Attack, { type = "Multiplier", var = "SoulEater"})
-		modDB:NewMod("Speed", "INC", 5, "Base", ModFlag.Cast, { type = "Multiplier", var = "SoulEater" })
+		modDB:NewMod("Speed", "INC", 1, "Base", ModFlag.Attack, { type = "Multiplier", var = "SoulEater"})
+		modDB:NewMod("Speed", "INC", 1, "Base", ModFlag.Cast, { type = "Multiplier", var = "SoulEater" })
+		modDB:NewMod("WarcrySpeed", "INC", 1, "Base", 0, KeywordFlag.Warcry, { type = "Multiplier", var = "SoulEater" })
 		modDB:NewMod("ActiveTrapLimit", "BASE", data.characterConstants["base_number_of_traps_allowed"] or data.characterConstants["TrapBaseLimit"] or 0, "Base")
 		modDB:NewMod("ActiveMineLimit", "BASE", data.characterConstants["base_number_of_remote_mines_allowed"] or 0, "Base")
 		modDB:NewMod("MineThrowCount", "BASE", 1, "Base")
@@ -1455,6 +1458,7 @@ function calcs.initEnv(build, mode, override, specEnv)
 		end
 
 		env.itemSlotIndex = { }
+		local charmEmpowerments = {}
 		for _, slot in pairs(build.itemsTab.orderedSlots) do
 			local slotName = slot.slotName
 			local item = items[slotName]
@@ -1481,8 +1485,14 @@ function calcs.initEnv(build, mode, override, specEnv)
 				env.itemModDB.multipliers[item.base.subType..slotName:gsub(" ", "").."MaxCharges"] = item.flaskData.chargesMax
 				item = nil
 			elseif item and item.type == "Charm" then
+				env.equippedCharms[item] = true
 				if slot.active then
 					env.charms[item] = true
+				end
+				local isUnique = item.rarity == "UNIQUE" or item.rarity == "RELIC"
+				local charmEmpowermentKey = isUnique and item.title or item.baseName
+				if charmEmpowermentKey then
+					charmEmpowerments[charmEmpowermentKey:lower()] = charmEmpowermentKey
 				end
 				item = nil
 			end
@@ -1496,6 +1506,8 @@ function calcs.initEnv(build, mode, override, specEnv)
 					item = nil
 				else
 					scale = parentItem.socketedJewelEffectModifier
+					local socketedVar = item.baseName:gsub(" ", "") .. "SocketedIn" .. slot.parentSlot.slotName
+					env.itemModDB.multipliers[socketedVar] = (env.itemModDB.multipliers[socketedVar] or 0) + 1
 				end
 			end
 			if slot.nodeId and item and item.type == "Jewel" and item.jewelData and item.jewelData.jewelIncEffectFromClassStart and not (node and node.sinister) then
@@ -1769,9 +1781,45 @@ function calcs.initEnv(build, mode, override, specEnv)
 					end
 
 					env.itemModDB.multipliers[item.type:gsub(" ", ""):gsub(".+Handed", "").."Item"] = (env.itemModDB.multipliers[item.type:gsub(" ", ""):gsub(".+Handed", "").."Item"] or 0) + 1
+					-- Affinities count each item once per tag
+					local itemTags = { }
+					for _, modLines in ipairs({ item.implicitModLines, item.explicitModLines }) do
+						for _, modLine in ipairs(modLines) do
+							if item:CheckModLineVariant(modLine) then
+								for _, tag in ipairs(modLine.modTags or { }) do
+									itemTags[tag] = true
+								end
+							end
+						end
+					end
+					for tag in pairs(itemTags) do
+						env.itemModDB.multipliers["AffinityItem"..tag] = (env.itemModDB.multipliers["AffinityItem"..tag] or 0) + 1
+					end
 					for _, resist in ipairs({ "Fire", "Cold", "Lightning", "Chaos" }) do
 						if itemHasResistModifier(item, resist) then
 							env.itemModDB.multipliers[resist .. "ResistModItem"] = (env.itemModDB.multipliers[resist .. "ResistModItem"] or 0) + 1
+						end
+					end
+				end
+			end
+		end
+		env.charmEmpowerments = charmEmpowerments
+		-- Empowerments are attributed to the thing giving the flag
+		local wildwoodSource
+		for _, modStore in ipairs({ env.itemModDB, env.modDB, nodesModsList }) do
+			local flagSource = modStore:Tabulate("FLAG", nil, "WildwoodEmpowermentsFromCharms")[1]
+			if flagSource then
+				wildwoodSource = flagSource.mod.source
+				break
+			end
+		end
+		if wildwoodSource then
+			for name in pairs(charmEmpowerments) do
+				for _, line in ipairs(data.charmEmpowerments[name] or {}) do
+					local modList, extra = modLib.parseMod(line)
+					if modList and not extra then
+						for _, mod in ipairs(modList) do
+							env.itemModDB:AddMod(modLib.setSource(mod, wildwoodSource))
 						end
 					end
 				end
@@ -1791,7 +1839,6 @@ function calcs.initEnv(build, mode, override, specEnv)
 				env.charms[override.toggleCharm] = true
 			end
 		end
-
 		local augmentLimits = { }
 		for augmentName, count in pairs(augmentCounts) do
 			local dbAugment = data.itemMods.Runes[augmentName] or {}
@@ -2016,6 +2063,14 @@ function calcs.initEnv(build, mode, override, specEnv)
 				if not group then
 					-- Create a new group for this skill
 					group = { label = "", enabled = true, gemList = { }, source = grantedSkill.source, slot = grantedSkill.slotName }
+					local effect = data.skills[grantedSkill.skillId]
+					if effect and effect.skillTypes[SkillType.MultipleReservation] then
+						local stats = calcLib.buildSkillInstanceStats({ level = grantedSkill.level, quality = 0 }, effect, effect.statSets[1])
+						-- Start with the requested number of minions without reserving extra Spirit.
+						if stats.skill_desired_initial_amount and stats.first_X_minions_have_0_base_spirit_reservation then
+							group.groupCount = m_min(stats.skill_desired_initial_amount, stats.first_X_minions_have_0_base_spirit_reservation)
+						end
+					end
 					t_insert(build.skillsTab.socketGroupList, group)
 					markList[group] = true
 				end
@@ -2249,6 +2304,12 @@ function calcs.initEnv(build, mode, override, specEnv)
 		local supportLists = { }
 		local groupCfgList = { }
 		local processedSockets = {}
+		-- granted effects normally refer to the global tables in data.skills,
+		-- which means that modifying them will do so permanently until the
+		-- client is restarted. this avoids that by mapping from the original
+		-- table to a modified table.
+		---@type table<table, table>
+		local fromItemReplacements = {}
 		-- Process support gems adding them to applicable support lists
 		for index, group in ipairs(build.skillsTab.socketGroupList) do
 			group.usingSkillSet = build.skillsTab:GetSocketGroupWeaponSet(group)
@@ -2295,8 +2356,13 @@ function calcs.initEnv(build, mode, override, specEnv)
 						if grantedEffect and not grantedEffect.support then
 							grantedEffect = env.data.skills["Support"..value.skillId]
 						end
-						grantedEffect.fromItem = true
 						if grantedEffect then
+							if not fromItemReplacements[grantedEffect] then
+								local taggedGrantedEffect = copyTable(grantedEffect, true)
+								taggedGrantedEffect.fromItem = true
+								fromItemReplacements[grantedEffect] = taggedGrantedEffect
+							end
+							grantedEffect = fromItemReplacements[grantedEffect]
 							for _, targetList in ipairs(targetListList) do
 								t_insert(targetList, {
 									grantedEffect = grantedEffect,
