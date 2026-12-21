@@ -70,6 +70,16 @@
     <h3 id="ioTitle"></h3>
     <textarea id="ioText" rows="10" spellcheck="false"></textarea>
     <p id="ioError" class="error"></p>
+    <fieldset id="plannerBox" hidden>
+      <legend>In-game build planner (.build)</legend>
+      <label>Loadout <select id="plannerLoadout"></select></label>
+      <label>Author <input id="plannerAuthor" maxlength="100" placeholder="optional"></label>
+      <label title="Items without a slot note get a generated summary of their mods as the in-game note"><input id="plannerGenText" type="checkbox" checked> generated item notes</label>
+      <button type="button" id="plannerDownload">Download .build</button>
+      <p id="plannerStatus" class="hint"></p>
+      <p class="muted hint">Put the file in <code>Documents/My Games/Path of Exile 2/BuildPlanner/</code>. With Steam on Linux that is
+        <code>~/.local/share/Steam/steamapps/compatdata/2694490/pfx/drive_c/users/steamuser/Documents/My Games/Path of Exile 2/BuildPlanner/</code>.</p>
+    </fieldset>
     <menu>
       <button value="cancel">Close</button>
       <button id="ioOk" value="ok">OK</button>

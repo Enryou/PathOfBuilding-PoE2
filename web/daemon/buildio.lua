@@ -166,3 +166,82 @@ ctx.register("newBuild", function()
 	newBuild()
 	return { buildName = build.buildName }, "Started a new build"
 end, { mutates = true })
+
+-- In-game build planner (.build files) through PoB's own exporter (src/Modules/BuildExportPoE2.lua).
+-- The daemon only returns the JSON text; the browser downloads it and the player drops it into
+-- Documents/My Games/Path of Exile 2/BuildPlanner, so no file path ever comes from a request.
+local MAX_PLANNER_TEXT = { name = 100, author = 100, description = 4000 }
+local plannerExport
+
+local function planner()
+	plannerExport = plannerExport or LoadModule("Modules/BuildExportPoE2")
+	return plannerExport
+end
+
+local function plannerLoadouts()
+	local list = {}
+	for _, l in ipairs(planner().GetLoadouts(build)) do
+		local spec = build.treeTab.specList[l.specIndex]
+		list[#list + 1] = { name = l.name, label = l.fileName, fileName = l.fileName, specIndex = l.specIndex,
+			skillSetId = l.skillSetId, itemSetId = l.itemSetId, treeVersion = spec and spec.treeVersion }
+	end
+	if #list == 0 then
+		-- Set names that don't pair up into loadouts: offer the sets currently active, like PoB's
+		-- "Export Selected Sets" with its default picks.
+		local spec = build.treeTab.specList[build.treeTab.activeSpec]
+		list[1] = { name = "Current sets", label = "Current sets", fileName = "Current sets",
+			specIndex = build.treeTab.activeSpec, skillSetId = build.skillsTab.activeSkillSetId,
+			itemSetId = build.itemsTab.activeItemSetId, treeVersion = spec and spec.treeVersion }
+	end
+	for i, l in ipairs(list) do l.index = i end
+	return list
+end
+
+local function plannerText(args, key)
+	local v = args[key]
+	if v == nil then return nil end
+	if type(v) ~= "string" then error(key .. " must be a string", 0) end
+	if #v > MAX_PLANNER_TEXT[key] * 4 then error(key .. " is too long", 0) end
+	v = ctx.trim(v)
+	if key ~= "description" and v:find("%c") then error(key .. " must be one line without control characters", 0) end
+	if key == "description" then ctx.checkLines(v, key) end
+	-- Count UTF-8 characters (bytes that are not continuation bytes), as the browser's maxlength does for these.
+	local chars = select(2, v:gsub("[^\128-\191]", ""))
+	if chars > MAX_PLANNER_TEXT[key] then error(string.format("%s is too long (max %d characters)", key, MAX_PLANNER_TEXT[key]), 0) end
+	return v ~= "" and v or nil
+end
+
+ctx.register("buildPlannerLoadouts", function()
+	return { loadouts = plannerLoadouts() }
+end)
+
+-- args: loadout = an index from buildPlannerLoadouts, or "*" for all (PoB refuses "*" when two loadouts share a file name); name, author, description (optional);
+-- generatedItemText (default true): items without a slot note get PoB's generated mod summary as their in-game note.
+ctx.register("exportBuildPlanner", function(args)
+	args = type(args) == "table" and args or {}
+	if args.loadout ~= "*" and (type(args.loadout) ~= "number" or args.loadout % 1 ~= 0) then
+		error("loadout must be an index from buildPlannerLoadouts or \"*\"", 0)
+	end
+	if args.generatedItemText ~= nil and type(args.generatedItemText) ~= "boolean" then error("generatedItemText must be true or false", 0) end
+	local name = plannerText(args, "name") or (build.buildName ~= "" and build.buildName) or "Unnamed"
+	local meta = { author = plannerText(args, "author"), description = plannerText(args, "description"),
+		useGeneratedItemText = args.generatedItemText ~= false }
+	local loadouts = plannerLoadouts()
+	local picked = loadouts
+	if args.loadout ~= "*" then
+		if not loadouts[args.loadout] then error(string.format("no loadout %d (there are %d)", args.loadout, #loadouts), 0) end
+		picked = { loadouts[args.loadout] }
+	end
+	local files, seen = {}, {}
+	for _, l in ipairs(picked) do
+		-- Same file names as PoB's "Export All Loadouts": "<build> - <loadout> [1.0].build".
+		local fileName = planner().LoadoutPath(planner().BuildPath(name, nil, ""), l.fileName, l.treeVersion)
+		if seen[fileName:lower()] then error("two loadouts export to the same file name: " .. fileName, 0) end
+		seen[fileName:lower()] = true
+		meta.name = string.format("%s - %s", name, l.name)
+		local json, err = planner().Export(build, meta, l)
+		if not json then error("export failed: " .. tostring(err), 0) end
+		files[#files + 1] = { loadout = l.name, fileName = fileName, json = json }
+	end
+	return { files = files }
+end)

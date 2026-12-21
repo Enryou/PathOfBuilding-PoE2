@@ -21,6 +21,10 @@ node web/server/server.js
 
 Open the URL it prints (`http://127.0.0.1:49190/#t=…`). The token in the URL fragment authorises the page; it is not sent in requests' URLs and is dropped from the address bar after load.
 
+### In-game build planner
+
+**Export** also offers a `.build` file for the in-game build planner, made by PoB's own exporter (`src/Modules/BuildExportPoE2.lua`): pick one loadout or all loadouts (one file each). The browser downloads it; move it into `Documents/My Games/Path of Exile 2/BuildPlanner/` (Steam on Linux: `~/.local/share/Steam/steamapps/compatdata/2694490/pfx/drive_c/users/steamuser/Documents/My Games/Path of Exile 2/BuildPlanner/`). Item slot notes become the in-game item notes. CLI: `web/bin/pob buildPlannerLoadouts`, `web/bin/pob exportBuildPlanner '{"loadout": 1}'` (an index from `buildPlannerLoadouts`, or `"*"` for all). When the set names don't pair up into loadouts, the active tree, skill set and item set are offered as "Current sets".
+
 ### Tree art (optional)
 
 The passive tree draws PoB's own art (class and ascendancy backgrounds, node icons and frames) once it has been converted for the browser:

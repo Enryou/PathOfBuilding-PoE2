@@ -229,6 +229,7 @@ document.getElementById('importBtn').addEventListener('click', () => {
   document.getElementById('ioText').value = '';
   document.getElementById('ioError').textContent = '';
   document.getElementById('ioOk').hidden = false;
+  document.getElementById('plannerBox').hidden = true;
   dlg.showModal();
 });
 document.getElementById('exportBtn').addEventListener('click', async () => {
@@ -239,8 +240,58 @@ document.getElementById('exportBtn').addEventListener('click', async () => {
   document.getElementById('ioText').value = r.code;
   document.getElementById('ioError').textContent = '';
   document.getElementById('ioOk').hidden = true;
+  await fillPlannerLoadouts();
   dlg.showModal();
   document.getElementById('ioText').select();
+});
+
+// In-game build planner export: the daemon returns PoB's .build JSON, the browser saves it as a download.
+async function fillPlannerLoadouts() {
+  const box = document.getElementById('plannerBox');
+  const r = await act('buildPlannerLoadouts');
+  const list = (r && r.loadouts) || [];
+  box.hidden = list.length === 0;
+  document.getElementById('plannerStatus').textContent = '';
+  const opts = list.map((l) => h('option', { value: l.index, text: l.label }));
+  if (list.length > 1) opts.push(h('option', { value: '*', text: 'All loadouts (one file each)' }));
+  document.getElementById('plannerLoadout').replaceChildren(...opts);
+}
+
+function saveFile(fileName, text) {
+  const url = URL.createObjectURL(new Blob([text], { type: 'application/json' }));
+  const a = h('a', { href: url, download: fileName });
+  document.body.append(a);
+  a.click();
+  a.remove();
+  setTimeout(() => URL.revokeObjectURL(url), 10000);
+}
+
+document.getElementById('plannerDownload').addEventListener('click', async () => {
+  // Report inside the dialog: a modal dialog covers the toast.
+  const status = document.getElementById('plannerStatus');
+  const sel = document.getElementById('plannerLoadout').value;
+  const author = document.getElementById('plannerAuthor').value.trim();
+  status.classList.remove('error');
+  status.textContent = 'Exporting…';
+  let r;
+  try {
+    r = await api('exportBuildPlanner', {
+      loadout: sel === '*' ? '*' : Number(sel),
+      author: author || undefined,
+      generatedItemText: document.getElementById('plannerGenText').checked,
+    });
+  } catch (err) {
+    status.classList.add('error');
+    status.textContent = err.message;
+    return;
+  }
+  // Browsers may ask once before allowing several downloads from one click.
+  r.files.forEach((f, i) => setTimeout(() => saveFile(f.fileName, f.json), i * 300));
+  status.textContent = `Downloading ${r.files.length} .build file${r.files.length > 1 ? 's' : ''}: ${r.files.map((f) => f.fileName).join(', ')}`;
+});
+document.getElementById('plannerAuthor').addEventListener('keydown', (e) => {
+  // Enter would submit the dialog form through its first button (Close).
+  if (e.key === 'Enter') { e.preventDefault(); document.getElementById('plannerDownload').click(); }
 });
 document.getElementById('ioOk').addEventListener('click', async (e) => {
   if (dlg.dataset.mode !== 'import') return;
