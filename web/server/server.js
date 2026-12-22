@@ -13,6 +13,7 @@ const path = require('node:path');
 const crypto = require('node:crypto');
 const { spawn } = require('node:child_process');
 const { artTarget, resolveArtFile } = require('./artpath.js');
+const { createAccount } = require('./poeaccount.js');
 
 const PORT = Number(process.env.POB_WEB_PORT || 49190);
 const HOST = '127.0.0.1';
@@ -275,6 +276,18 @@ function broadcast(event, data) {
   const payload = `event: ${event}\ndata: ${JSON.stringify(data)}\n\n`;
   for (const res of clients) res.write(payload);
 }
+
+// ---------------------------------------------------------------- Path of Exile account (character import)
+// Commands the server answers itself; importCharacter downloads the character, then the daemon imports it.
+const pobVersion = (fs.readFileSync(path.join(REPO_DIR, 'manifest.xml'), 'utf8').match(/<Version number="([\d.]+)"/) || [])[1] || '0';
+const account = createAccount({ stateDir: STATE_DIR, pobVersion, onChange: (s) => broadcast('account', s) });
+const IMPORT_FLAGS = ['tree', 'items', 'newBuild', 'clearJewels', 'clearItems', 'clearSkills', 'ignoreWeaponSwap'];
+const ACCOUNT_CMDS = {
+  accountStatus: async () => account.status(),
+  accountLogin: async () => account.startLogin(),
+  accountLogout: async () => account.logout(),
+  accountCharacters: async () => account.characters(),
+};
 setInterval(() => { for (const res of clients) res.write(': ping\n\n'); }, 15000).unref();
 
 // ---------------------------------------------------------------- http
@@ -381,7 +394,17 @@ async function handleRequest(req, res) {
     if (typeof cmd !== 'string' || !/^[A-Za-z][A-Za-z0-9_]*$/.test(cmd)) return send(res, 400, { ok: false, error: 'bad cmd' });
     if (ADMIN_ONLY.has(cmd) && role !== 'admin') return send(res, 403, { ok: false, error: `${cmd} needs the admin token` });
     const actor = role === 'admin' ? 'claude' : 'you';
+    if (Object.hasOwn(ACCOUNT_CMDS, cmd)) {
+      try { return send(res, 200, { ok: true, result: await ACCOUNT_CMDS[cmd](args) }); } catch (e) { return send(res, 400, { ok: false, error: e.message }); }
+    }
     let cmdArgs = args;
+    if (cmd === 'importCharacter') {
+      // The character data only ever comes from pathofexile.com through this server.
+      const a = args && typeof args === 'object' ? args : {};
+      cmdArgs = {};
+      for (const k of IMPORT_FLAGS) if (k in a) cmdArgs[k] = a[k];
+      try { cmdArgs.character = await account.character(a.name); } catch (e) { return send(res, 400, { ok: false, error: e.message }); }
+    }
     if (cmd === 'importCode' && args && typeof args === 'object') {
       // The importLink argument only ever comes from a link this server resolved and fetched itself.
       const { importLink, ...rest } = args;

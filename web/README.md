@@ -21,6 +21,10 @@ node web/server/server.js
 
 Open the URL it prints (`http://127.0.0.1:49190/#t=…`). The token in the URL fragment authorises the page; it is not sent in requests' URLs and is dropped from the address bar after load.
 
+### Character import from your account
+
+**Import** also lists the Path of Exile 2 characters of your pathofexile.com account and imports one, the way PoB does: OAuth sign-in with PoB's public client `pob` (PKCE, callback on `http://localhost:49082`-`49084`), `GET /character/poe2/<name>`, then PoB's own importer. The sign-in opens in your browser; the server keeps the token in `web/.state/poe-account.json` (owner-only, plain text, like PoB's settings file) until you click **Sign out**. Only `account:profile` and `account:characters` are requested.
+
 ### In-game build planner
 
 **Export** also offers a `.build` file for the in-game build planner, made by PoB's own exporter (`src/Modules/BuildExportPoE2.lua`): pick one loadout or all loadouts (one file each). The browser downloads it; move it into `Documents/My Games/Path of Exile 2/BuildPlanner/` (Steam on Linux: `~/.local/share/Steam/steamapps/compatdata/2694490/pfx/drive_c/users/steamuser/Documents/My Games/Path of Exile 2/BuildPlanner/`). Item slot notes become the in-game item notes. CLI: `web/bin/pob buildPlannerLoadouts`, `web/bin/pob exportBuildPlanner '{"loadout": 1}'` (an index from `buildPlannerLoadouts`, or `"*"` for all). When the set names don't pair up into loadouts, the active tree, skill set and item set are offered as "Current sets".

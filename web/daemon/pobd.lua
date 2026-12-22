@@ -386,7 +386,7 @@ ctx.register("evalMut", function(args)
 end, { mutates = true })
 
 ---------------------------------------------------------------- subsystem modules
-for _, mod in ipairs({ "stats", "tree", "skills", "items", "config", "buildio", "search" }) do
+for _, mod in ipairs({ "stats", "tree", "skills", "items", "config", "buildio", "search", "account" }) do
 	local path = daemonDir .. "/" .. mod .. ".lua"
 	if readFile(path) then
 		local chunk = assert(loadfile(path))

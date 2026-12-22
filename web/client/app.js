@@ -230,7 +230,10 @@ document.getElementById('importBtn').addEventListener('click', () => {
   document.getElementById('ioError').textContent = '';
   document.getElementById('ioOk').hidden = false;
   document.getElementById('plannerBox').hidden = true;
+  document.getElementById('accountBox').hidden = false;
+  document.getElementById('accountMsg').textContent = '';
   dlg.showModal();
+  refreshAccount();
 });
 document.getElementById('exportBtn').addEventListener('click', async () => {
   const r = await act('exportCode');
@@ -240,6 +243,7 @@ document.getElementById('exportBtn').addEventListener('click', async () => {
   document.getElementById('ioText').value = r.code;
   document.getElementById('ioError').textContent = '';
   document.getElementById('ioOk').hidden = true;
+  document.getElementById('accountBox').hidden = true;
   await fillPlannerLoadouts();
   dlg.showModal();
   document.getElementById('ioText').select();
@@ -305,6 +309,110 @@ document.getElementById('ioOk').addEventListener('click', async (e) => {
     document.getElementById('ioError').textContent = err.message;
   }
 });
+
+// Character import from a Path of Exile account: the server signs in the way PoB does (OAuth with PoB's
+// client) and downloads the character; the engine imports it with PoB's own importer.
+const accEl = (id) => document.getElementById(id);
+let accCharsLoaded = false;
+let accChars = []; // { name, level, league, baseClass, label }
+let ascNames = null; // internal id ("Duelist2") -> { class, ascendancy }
+let accGen = 0; // bumped on sign-out so a character list that arrives late is dropped
+// Disable a button while its request runs (no double imports or double sign-ins).
+async function busy(id, fn) {
+  const b = accEl(id);
+  if (b.disabled) return;
+  b.disabled = true;
+  try { await fn(); } finally { b.disabled = false; }
+}
+function showAccount(s) {
+  accEl('accountStatus').textContent = s.signedIn
+    ? `Signed in${s.username ? ` as ${s.username}` : ''}.`
+    : s.loginPending ? 'Waiting for the sign-in in the browser tab that opened (2 minutes)…' : 'Not signed in.';
+  if (s.error) { accEl('accountMsg').classList.add('error'); accEl('accountMsg').textContent = s.error; }
+  accEl('accountLogin').hidden = s.signedIn || s.loginPending;
+  accEl('accountLogout').hidden = !s.signedIn;
+  accEl('accountReload').hidden = !s.signedIn;
+  if (!s.signedIn) { accGen++; accCharsLoaded = false; accChars = []; showCharList(); }
+  else if (!accCharsLoaded && !dlg.hidden && dlg.open && !accEl('accountBox').hidden) loadCharacters();
+}
+async function refreshAccount() {
+  try { showAccount(await api('accountStatus')); } catch (e) { accEl('accountStatus').textContent = e.message; }
+}
+function accountMessage(text, isError) {
+  accEl('accountMsg').classList.toggle('error', !!isError);
+  accEl('accountMsg').replaceChildren(text);
+}
+function fillFilter(id, values) {
+  const sel = accEl(id);
+  const keep = sel.value;
+  sel.replaceChildren(h('option', { value: '', text: 'All' }), ...values.map((v) => h('option', { value: v, text: v })));
+  sel.value = values.includes(keep) ? keep : '';
+}
+function showCharList() {
+  const any = accChars.length > 0;
+  for (const id of ['accLeagueBox', 'accClassBox', 'accountChars', 'accountOpts']) accEl(id).hidden = !any;
+  const league = accEl('accLeague').value, cls = accEl('accClass').value;
+  const shown = accChars.filter((c) => (!league || c.league === league) && (!cls || c.baseClass === cls));
+  accEl('accountChars').replaceChildren(...shown.map((c) => h('option', { value: c.name, text: c.label })));
+  accEl('accountImport').disabled = shown.length === 0;
+}
+async function loadCharacters() {
+  accCharsLoaded = true;
+  const gen = accGen;
+  accountMessage('Loading characters…');
+  try {
+    const r = await api('accountCharacters');
+    if (!ascNames) ascNames = (await api('ascendancyNames')).names;
+    if (gen !== accGen) return;
+    accChars = r.characters.map((c) => {
+      const m = ascNames[c.class];
+      const baseClass = m ? m.class : c.class.replace(/\d+$/, '');
+      const shownClass = m && m.ascendancy !== 'None' ? `${m.class} · ${m.ascendancy}` : baseClass;
+      return { ...c, baseClass, label: `${c.name} (${shownClass} ${c.level}, ${c.league})` };
+    }).sort((a, b) => a.name.localeCompare(b.name));
+    const uniq = (key) => [...new Set(accChars.map((c) => c[key]))].sort((a, b) => a.localeCompare(b));
+    fillFilter('accLeague', uniq('league'));
+    fillFilter('accClass', uniq('baseClass'));
+    showCharList();
+    accountMessage(accChars.length ? '' : 'This account has no Path of Exile 2 characters.');
+  } catch (e) {
+    if (gen !== accGen) return;
+    accCharsLoaded = false;
+    accountMessage(e.message, true);
+  }
+}
+accEl('accLeague').addEventListener('change', showCharList);
+accEl('accClass').addEventListener('change', showCharList);
+accEl('accountLogin').addEventListener('click', () => busy('accountLogin', async () => {
+  accountMessage('');
+  let r;
+  try { r = await api('accountLogin'); } catch (e) { accountMessage(e.message, true); return; }
+  window.open(r.authUrl, '_blank', 'noopener');
+  // In case the browser blocked the new tab.
+  accountMessage(h('span', {}, ['If no tab opened: ', h('a', { href: r.authUrl, target: '_blank', rel: 'noopener noreferrer', text: 'open the pathofexile.com sign-in' }), '.']));
+  await refreshAccount();
+}));
+accEl('accountLogout').addEventListener('click', async () => {
+  try { showAccount(await api('accountLogout')); accountMessage('Signed out; the saved sign-in was deleted.'); } catch (e) { accountMessage(e.message, true); }
+});
+accEl('accountReload').addEventListener('click', () => busy('accountReload', loadCharacters));
+accEl('accountImport').addEventListener('click', () => busy('accountImport', async () => {
+  const name = accEl('accountChars').value;
+  if (!name) return;
+  accountMessage(`Importing ${name}…`);
+  try {
+    const r = await api('importCharacter', {
+      name,
+      tree: accEl('accTree').checked, items: accEl('accItems').checked, newBuild: accEl('accNewBuild').checked,
+      clearJewels: accEl('accClearJewels').checked, clearItems: accEl('accClearItems').checked,
+      clearSkills: accEl('accClearSkills').checked, ignoreWeaponSwap: accEl('accIgnoreSwap').checked,
+    });
+    dlg.close();
+    toast(`Imported ${r.name}. ${r.messages.join(' ')}`, r.messages.some((m) => /unrecognised|not recognised/i.test(m)));
+  } catch (e) {
+    accountMessage(e.message, true);
+  }
+}));
 
 // ---------------------------------------------------------------- sidebar
 function renderMainSkill(s) {
@@ -404,6 +512,8 @@ async function listen() {
             store.lastChange = ch;
             addChange(ch);
             refresh();
+          } else if (ev === 'account' && data) {
+            showAccount(JSON.parse(data));
           } else if (ev === 'daemon' && data) {
             showDaemonStatus(JSON.parse(data).status);
           }

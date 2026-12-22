@@ -70,6 +70,27 @@
     <h3 id="ioTitle"></h3>
     <textarea id="ioText" rows="10" spellcheck="false"></textarea>
     <p id="ioError" class="error"></p>
+    <fieldset id="accountBox" hidden>
+      <legend>Character from your Path of Exile account</legend>
+      <p id="accountStatus" class="hint"></p>
+      <button type="button" id="accountLogin">Sign in to pathofexile.com</button>
+      <button type="button" id="accountLogout" hidden>Sign out</button>
+      <button type="button" id="accountReload" hidden>Load characters</button>
+      <label id="accLeagueBox" hidden>League <select id="accLeague"></select></label>
+      <label id="accClassBox" hidden>Class <select id="accClass"></select></label>
+      <select id="accountChars" hidden></select>
+      <span id="accountOpts" hidden>
+        <label><input id="accTree" type="checkbox" checked> passive tree</label>
+        <label><input id="accItems" type="checkbox" checked> items and skills</label>
+        <label title="Off: import into the build that is open now, like PoB does"><input id="accNewBuild" type="checkbox" checked> new build</label>
+        <label title="Off: keep the current jewels; the imported ones go into their sockets and the rest stay. No effect with new build."><input id="accClearJewels" type="checkbox" checked> replace jewels</label>
+        <label title="Off: keep the current equipment; slots the character has an item in get the imported one, empty ones keep what was there. No effect with new build."><input id="accClearItems" type="checkbox" checked> replace equipment</label>
+        <label title="Off: keep the current skill groups and add the imported ones after them. No effect with new build."><input id="accClearSkills" type="checkbox" checked> replace skills</label>
+        <label><input id="accIgnoreSwap" type="checkbox"> ignore weapon swap</label>
+        <button type="button" id="accountImport">Import character</button>
+      </span>
+      <p id="accountMsg" class="hint"></p>
+    </fieldset>
     <fieldset id="plannerBox" hidden>
       <legend>In-game build planner (.build)</legend>
       <label>Loadout <select id="plannerLoadout"></select></label>
