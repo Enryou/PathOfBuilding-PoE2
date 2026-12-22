@@ -217,6 +217,72 @@ end)
 
 -- args: loadout = an index from buildPlannerLoadouts, or "*" for all (PoB refuses "*" when two loadouts share a file name); name, author, description (optional);
 -- generatedItemText (default true): items without a slot note get PoB's generated mod summary as their in-game note.
+-- PoB's exporter (BuildExportPoE2.lua buildSkills) writes one skill per socket group: the group's main skill with
+-- the group's supports. Two cases lose skill gems there:
+--  - the main skill is one a support grants (e.g. Quill Burst's triggered skill): that support is exported as the
+--    skill and the group's real skill gem (Rapid Assault) is dropped;
+--  - groups with more than one skill gem (Cast on Block + Detonate Dead) keep only the main one.
+-- For the export only, point such groups at their first real skill gem and give every other skill gem its own
+-- group. Returns a function that puts the skill set back.
+local function isSupportGem(gem) return gem.gemData and gem.gemData.grantedEffect.support end
+local function isSkillGem(gem)
+	local ge = gem.gemData and gem.gemData.grantedEffect
+	return gem.enabled ~= false and ge and not ge.support and not ge.hideFromSideBar and gem.gemData.gameId ~= nil
+end
+local function prepareSkillsForPlanner(skillSetId)
+	local skillSet = build.skillsTab.skillSets[skillSetId]
+	if not skillSet or not skillSet.socketGroupList then return function() end end
+	local list = skillSet.socketGroupList
+	local saved, added = {}, {}
+	for gi = #list, 1, -1 do
+		local g = list[gi]
+		if g.enabled ~= false and g.gemList then
+			-- The exporter's choice: displaySkillList[main] (active set) or the main-th gem with a non-support effect.
+			local idx = tonumber(g.mainActiveSkill) or 1
+			-- activeSkillGems(group) in the exporter: one entry per gem effect that isn't a support.
+			local effectGems = {}
+			for _, gem in ipairs(g.gemList) do
+				if gem.enabled and (gem.gemData or gem.grantedEffect) then
+					for _, ge in ipairs(gem.gemData and gem.gemData.grantedEffectList or { gem.grantedEffect }) do
+						if not ge.support and not ge.hideFromSideBar then effectGems[#effectGems + 1] = gem end
+					end
+				end
+			end
+			local chosen
+			if g.displaySkillList then
+				local s = g.displaySkillList[idx]
+				chosen = s and s.activeEffect.srcInstance
+			else
+				chosen = effectGems[idx]
+			end
+			local main
+			for _, gem in ipairs(g.gemList) do if isSkillGem(gem) then main = main or gem end end
+			if chosen and isSupportGem(chosen) and main then
+				saved[#saved + 1] = { g, g.mainActiveSkill, g.displaySkillList }
+				g.displaySkillList = nil -- the exporter then picks activeSkillGems(group)[main]: our real skill gem
+				local pos = 1
+				for i, gem in ipairs(effectGems) do if gem == main then pos = i break end end
+				g.mainActiveSkill = pos
+				chosen = main
+			end
+			chosen = chosen or main
+			for _, gem in ipairs(g.gemList) do
+				if gem ~= chosen and isSkillGem(gem) then
+					local extra = { enabled = true, label = "", gemList = { gem }, mainActiveSkill = 1 }
+					table.insert(list, gi + 1, extra)
+					added[#added + 1] = extra
+				end
+			end
+		end
+	end
+	return function()
+		for _, e in ipairs(added) do
+			for i, g in ipairs(list) do if g == e then table.remove(list, i) break end end
+		end
+		for _, s in ipairs(saved) do s[1].mainActiveSkill, s[1].displaySkillList = s[2], s[3] end
+	end
+end
+
 ctx.register("exportBuildPlanner", function(args)
 	args = type(args) == "table" and args or {}
 	if args.loadout ~= "*" and (type(args.loadout) ~= "number" or args.loadout % 1 ~= 0) then
@@ -239,7 +305,10 @@ ctx.register("exportBuildPlanner", function(args)
 		if seen[fileName:lower()] then error("two loadouts export to the same file name: " .. fileName, 0) end
 		seen[fileName:lower()] = true
 		meta.name = string.format("%s - %s", name, l.name)
-		local json, err = planner().Export(build, meta, l)
+		local restore = prepareSkillsForPlanner(l.skillSetId)
+		local ok, json, err = pcall(planner().Export, build, meta, l)
+		restore()
+		if not ok then error("export failed: " .. tostring(json), 0) end
 		if not json then error("export failed: " .. tostring(err), 0) end
 		files[#files + 1] = { loadout = l.name, fileName = fileName, json = json }
 	end
