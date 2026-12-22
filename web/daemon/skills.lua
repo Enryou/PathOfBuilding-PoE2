@@ -4,6 +4,77 @@
 -- (SkillsTab.lua:1786-1787) and CalcSetup adds/removes generated groups during recalc.
 local ctx = ...
 
+-- Quality corruption (Vaal Orb: quality +/-1 to 3) isn't in PoB's gem format, which stores only corrupted +
+-- corruptLevel. PoBrowser2 keeps it on the gem as qualityBase (what the user typed) and qualityCorrupt (-3..3);
+-- gem.quality stays max(0, base + corruption) so PoB's calcs and PoB desktop see the real quality. The two values are
+-- written as extra <Gem> attributes by wrapping SkillsTab:Save/LoadSkill (PoB ignores unknown attributes on load).
+do
+	local cls = common.classes.SkillsTab
+	if cls and not cls.pobrowserQualityHooks then
+		cls.pobrowserQualityHooks = true
+		local origSave, origLoadSkill = cls.Save, cls.LoadSkill
+		function cls:Save(xml)
+			origSave(self, xml)
+			-- Same order as SkillsTab:Save: skill sets, then each set's groups followed by its removed groups (sorted keys).
+			local nodes = {}
+			for _, setNode in ipairs(xml) do
+				if setNode.elem == "SkillSet" then
+					for _, skillNode in ipairs(setNode) do if skillNode.elem == "Skill" then nodes[#nodes + 1] = skillNode end end
+				end
+			end
+			local k = 0
+			for _, setId in ipairs(self.skillSetOrderList) do
+				local set = self.skillSets[setId]
+				local groups = {}
+				for _, g in ipairs(set.socketGroupList) do groups[#groups + 1] = g end
+				local keys = {}
+				for key in pairs(set.removedSocketGroupList or {}) do keys[#keys + 1] = key end
+				table.sort(keys)
+				for _, key in ipairs(keys) do groups[#groups + 1] = set.removedSocketGroupList[key] end
+				for _, g in ipairs(groups) do
+					k = k + 1
+					local node = nodes[k]
+					if node then
+						local j = 0
+						for _, gemNode in ipairs(node) do
+							if gemNode.elem == "Gem" then
+								j = j + 1
+								local gem = g.gemList[j]
+								if gem and gem.qualityCorrupt and gem.qualityCorrupt ~= 0 then
+									gemNode.attrib.qualityBase = tostring(gem.qualityBase or gem.quality)
+									gemNode.attrib.qualityCorrupt = tostring(gem.qualityCorrupt)
+								end
+							end
+						end
+					end
+				end
+			end
+		end
+		function cls:LoadSkill(node, skillSetId)
+			local set = self.skillSets[skillSetId]
+			local before = set and #set.socketGroupList or 0
+			origLoadSkill(self, node, skillSetId)
+			set = self.skillSets[skillSetId]
+			local g = set and #set.socketGroupList > before and set.socketGroupList[#set.socketGroupList]
+			if not g then return end -- removed groups and skipped nodes keep plain quality
+			-- SkillsTab:LoadSkill adds one gem per child node, in order (SkillsTab.lua:326-401), like Save writes them.
+			local j = 0
+			for _, gemNode in ipairs(node) do
+				if gemNode.elem == "Gem" then
+					j = j + 1
+					local corrupt = tonumber(gemNode.attrib.qualityCorrupt)
+					local gem = g.gemList[j]
+					if gem and corrupt and corrupt >= -3 and corrupt <= 3 and corrupt ~= 0 then
+						gem.qualityBase = tonumber(gemNode.attrib.qualityBase) or gem.quality
+						gem.qualityCorrupt = corrupt
+						gem.quality = math.max(0, gem.qualityBase + corrupt)
+					end
+				end
+			end
+		end
+	end
+end
+
 local DIGIT_HEX = { ["0"] = "#000000", ["1"] = "#ff4040", ["2"] = "#40ff40", ["3"] = "#6060ff", ["4"] = "#ffff40",
 	["5"] = "#ff40ff", ["6"] = "#40ffff", ["7"] = "#ffffff", ["8"] = "#b3b3b3", ["9"] = "#666666" } -- same as app.js colorText
 
@@ -215,7 +286,7 @@ end
 -- Append a gem the way the gem-name callback does (SkillsTab.lua:815-875). Returns its index.
 local function insertGem(g, gemId, level, quality)
 	local t = build.skillsTab
-	local inst = { nameSpec = "", level = 1, quality = quality or t.defaultGemQuality or 0, enabled = true,
+	local inst = { nameSpec = "", level = 1, quality = quality or math.min(t.defaultGemQuality or 0, 20), enabled = true,
 		enableGlobal1 = true, enableGlobal2 = true, count = 1, new = true, corrupted = false, corruptLevel = 0, gemId = gemId }
 	table.insert(g.gemList, inst)
 	t:ProcessSocketGroup(g)
@@ -234,7 +305,7 @@ end
 -- Accepts "Fireball", "<id>", or { name|id, level?, quality? }.
 local function parseGemSpec(spec)
 	if type(spec) == "table" then
-		return resolveGemId(spec.id or spec.name), checkInt(spec.level, "level", 1, 40), checkInt(spec.quality, "quality", 0, 100)
+		return resolveGemId(spec.id or spec.name), checkInt(spec.level, "level", 1, 40), checkInt(spec.quality, "quality", 0, 20)
 	end
 	return resolveGemId(spec)
 end
@@ -358,7 +429,7 @@ ctx.register("addGem", function(args)
 	local g = findGroup(args.group)
 	checkExpected(g, nil, args)
 	local id = resolveGemId(args.id or args.name or args.gem)
-	local gem = g.gemList[insertGem(g, id, checkInt(args.level, "level", 1, 40), checkInt(args.quality, "quality", 0, 100))]
+	local gem = g.gemList[insertGem(g, id, checkInt(args.level, "level", 1, 40), checkInt(args.quality, "quality", 0, 20))]
 	commit(g)
 	ctx.recalc() -- runMutation recalcs again; harmless
 	return { group = indexOf(build.skillsTab.socketGroupList, g), gem = indexOf(g.gemList, gem), name = gemName(gem), level = gem.level, quality = gem.quality },
@@ -379,6 +450,7 @@ end, { mutates = true })
 local CORRUPT_LABEL = { [-1] = "-1 to Gem Level", [0] = "Corrupted", [1] = "+1 to Gem Level" }
 local function corruptText(gem)
 	if not gem.corrupted then return "Not Corrupted" end
+	if (gem.qualityCorrupt or 0) ~= 0 then return string.format("%+d%% Quality", gem.qualityCorrupt) end
 	return CORRUPT_LABEL[gem.corruptLevel or 0] or tostring(gem.corruptLevel)
 end
 
@@ -388,14 +460,23 @@ ctx.register("setGem", function(args)
 	checkExpected(g, gem, args)
 	if isLockedGem(g, j) then error(gemName(gem) .. " is granted by " .. tostring(g.source or "an item or passive") .. " and cannot be edited", 0) end
 	local level = checkInt(args.level, "level", 1, 40)
-	local quality = checkInt(args.quality, "quality", 0, 100)
+	local quality = checkInt(args.quality, "quality", 0, 20) -- typed quality (Gemcutter's Prism: up to 20)
 	local enabled = checkBool(args.enabled, "enabled")
 	local corrupted = checkBool(args.corrupted, "corrupted")
 	local corruptLevel = checkInt(args.corruptLevel, "corruptLevel", -1, 1)
+	local qualityCorrupt = checkInt(args.qualityCorrupt, "qualityCorrupt", -3, 3)
 	local count = checkInt(args.count, "count", 1, 100)
-	local before = { level = gem.level, quality = gem.quality, enabled = gem.enabled, count = gem.count or 1, corrupt = corruptText(gem) }
+	local before = { level = gem.level, quality = gem.quality, base = gem.qualityBase or gem.quality, enabled = gem.enabled, count = gem.count or 1, corrupt = corruptText(gem) }
 	if level then gem.level = level end
-	if quality then gem.quality = quality end
+	-- quality = what the user typed (base); a quality corruption is applied on top of it.
+	local base = quality or gem.qualityBase or gem.quality
+	local qc = gem.qualityCorrupt or 0
+	if qualityCorrupt ~= nil then qc = qualityCorrupt end
+	if corrupted == false or (corruptLevel and corruptLevel ~= 0) then qc = 0 end -- one Vaal outcome per gem
+	if qc ~= 0 then corrupted, corruptLevel = true, 0 end
+	gem.qualityCorrupt = qc ~= 0 and qc or nil
+	gem.qualityBase = qc ~= 0 and base or nil
+	gem.quality = math.max(0, base + qc)
 	if count then gem.count = count end
 	if enabled ~= nil and enabled ~= gem.enabled then
 		gem.enabled = enabled
@@ -418,6 +499,9 @@ ctx.register("setGem", function(args)
 	local name, changes = gemName(gem), {}
 	if gem.level ~= before.level then changes[#changes + 1] = "level " .. before.level .. " → " .. gem.level end
 	if gem.quality ~= before.quality then changes[#changes + 1] = "quality " .. before.quality .. " → " .. gem.quality end
+	-- A typed change can leave the effective quality unchanged (e.g. 1 -> 3 with -3 corruption, both 0): still a change.
+	local afterBase = gem.qualityBase or gem.quality
+	if afterBase ~= before.base and gem.quality == before.quality then changes[#changes + 1] = "typed quality " .. before.base .. " → " .. afterBase end
 	if (gem.count or 1) ~= before.count then changes[#changes + 1] = "count " .. before.count .. " → " .. gem.count end
 	if gem.enabled ~= before.enabled then changes[#changes + 1] = gem.enabled and "enabled" or "disabled" end
 	if corruptText(gem) ~= before.corrupt then changes[#changes + 1] = before.corrupt .. " → " .. corruptText(gem) end
@@ -516,31 +600,47 @@ local function recordTooltip(fill)
 end
 
 -- The gem card PoB shows when hovering a gem in the Skills tab (GemSelectControl -> GemTooltip.AddGemTooltip).
--- Quality stats of a skill gem as "current (0 - at 20 quality)", e.g. "Fires +1 (0 - 2) additional Projectiles".
--- Same approach as PoB's addQualityRangeInfo (GemTooltip.lua:278), which PoB uses only for passive-tree skills:
--- describe the stat at 20 quality, then put the current value and the 0-20 range in place of its number.
-local function addQualityRanges(tt, gem)
+-- Quality stats of a skill gem as "current (min - max)", e.g. "Fires +1 (0 - 2) additional Projectiles": current at the
+-- gem's effective quality, the range from quality 0 to 20 shifted by the gem's quality corruption and the quality it
+-- gets from outside (global modifiers, supports). Negative quality counts as 0. Same idea as PoB's addQualityRangeInfo
+-- (GemTooltip.lua:278), which PoB uses only for passive-tree skills.
+-- de: the gem's displayEffect when the last calc refreshed it (enabled or main group, CalcSetup.lua:2329), else nil.
+local function addQualityRanges(tt, gem, de)
 	local ge0 = gem.gemData.grantedEffect
 	if ge0.support then return end
-	local quality = gem.quality or 0
+	local effective = math.max(0, de and de.quality or gem.quality or 0)
+	local external = (de and de.quality or gem.quality or 0) - (gem.quality or 0)
+	local shift = (gem.qualityCorrupt or 0) + external
+	-- Typed quality is 0-20; older builds can hold more (PoB's default gem quality goes to 23).
+	local lo, hi = math.max(0, shift), math.max(0, math.max(20, gem.qualityBase or gem.quality or 0) + shift)
 	local header = false
+	-- Gemling's "Gem quality grants socketed skills an additional effect" (flag GemlingQuality) adds each gem's
+	-- altQualityStats; PoB's calcs and tooltip use them too (CalcSetup.lua:1156, GemTooltip.lua:228), coloured ENCHANTED.
+	local gemling = build.calcsTab.mainEnv and build.calcsTab.mainEnv.modDB:Flag(nil, "GemlingQuality")
 	for _, ge in ipairs({ ge0, unpack(gem.gemData.additionalGrantedEffects or {}) }) do
-		for _, qs in ipairs(ge.qualityStats or {}) do
+		local list = {}
+		for _, qs in ipairs(ge.qualityStats or {}) do list[#list + 1] = { qs, colorCodes.MAGIC } end
+		if gemling then for _, qs in ipairs(ge.altQualityStats or {}) do list[#list + 1] = { qs, colorCodes.ENCHANTED } end end
+		for _, entry in ipairs(list) do
+			local qs, colour = entry[1], entry[2]
 			local stat, per = qs[1], qs[2]
 			local statSet = ge.statSets and (ge.statSets[((qs[3] and qs[3][1]) or 0) + 1] or ge.statSets[1])
 			if stat and per and statSet then
-				local maxLines = build.data.describeStats({ [stat] = 20 * per }, statSet.statDescriptionScope, true)
-				local curLines = quality * per ~= 0 and build.data.describeStats({ [stat] = quality * per }, statSet.statDescriptionScope, true) or {}
-				for i, line in ipairs(maxLines) do
-					local cur = curLines[i] and curLines[i]:match("[%+%-]?(%d+%.?%d*)") or "0"
-					line = line:gsub("([%+%-]?)(%d+%.?%d*)", function(sign, num)
-						return (tonumber(cur) == 0 and "" or sign) .. cur .. " (0 - " .. (sign == "-" and "-" or "") .. num .. ")"
+				local function describe(q) return q * per ~= 0 and build.data.describeStats({ [stat] = q * per }, statSet.statDescriptionScope, true) or {} end
+				local hiLines, loLines, curLines = describe(math.max(hi, 1)), describe(lo), describe(effective)
+				if hi == 0 then hiLines = {} end
+				for i, line in ipairs(hiLines) do
+					local function num(lines) return lines[i] and lines[i]:match("[%+%-]?(%d+%.?%d*)") or "0" end
+					local cur, loN = num(curLines), num(loLines)
+					line = line:gsub("([%+%-]?)(%d+%.?%d*)", function(sign, hiN)
+						local neg = sign == "-" and "-" or ""
+						return (tonumber(cur) == 0 and "" or sign) .. cur .. " (" .. (tonumber(loN) == 0 and "0" or neg .. loN) .. " - " .. neg .. hiN .. ")"
 					end, 1)
 					if not header then
 						tt:AddSeparator(10) -- the separator marks the quality section; the card's top part already shows the quality
 						header = true
 					end
-					tt:AddLine(16, colorCodes.MAGIC .. line)
+					tt:AddLine(16, colour .. line)
 				end
 			end
 		end
@@ -560,7 +660,7 @@ ctx.register("gemTooltip", function(args)
 		local lvl = ge.levels and ge.levels[level]
 		if lvl then saved[#saved + 1] = { lvl, lvl.spiritReservationFlat, lvl.spiritReservationPercent } end
 	end
-	local ok, lines = pcall(recordTooltip, function(tt) GemTooltip.AddGemTooltip(tt, build, gem) addQualityRanges(tt, gem) end)
+	local ok, lines = pcall(recordTooltip, function(tt) GemTooltip.AddGemTooltip(tt, build, gem) addQualityRanges(tt, gem, (g.enabled ~= false or gi == build.mainSocketGroup) and gem.displayEffect or nil) end)
 	for _, s in ipairs(saved) do s[1].spiritReservationFlat, s[1].spiritReservationPercent = s[2], s[3] end
 	if not ok then error(lines, 0) end
 	return { rev = ctx.rev, group = gi, gem = j, name = gemName(gem), lines = lines }
@@ -708,6 +808,12 @@ ctx.provideState("skills", function()
 				spirit = lvl and lvl.spiritReservationFlat or nil,
 				tier = ge and ge.support and not ge.isLineage and gem.gemData and gem.gemData.Tier or nil,
 				lineage = (ge and ge.support and ge.isLineage) == true,
+				-- Quality: base typed by the user, Vaal quality change, and quality from outside the gem
+				-- (global modifiers such as Gemling's, supports) that PoB's calc adds (displayEffect.quality).
+				qualityBase = gem.qualityBase or gem.quality or 0, qualityCorrupt = gem.qualityCorrupt or 0,
+				-- displayEffect is only refreshed for enabled or main groups (CalcSetup.lua:2329); otherwise it is stale.
+				qualityExternal = (g.enabled ~= false or gi == build.mainSocketGroup) and gem.displayEffect and gem.displayEffect.quality
+					and (gem.displayEffect.quality - (gem.quality or 0)) or 0,
 			}
 		end
 		local active = {}

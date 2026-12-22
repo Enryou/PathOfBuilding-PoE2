@@ -19,7 +19,7 @@
 .sk-tag { margin-left: 6px; font-size: 11px; color: var(--muted); }
 .sk-corrupt { color: var(--bad); }
 .sk-err { font-size: 12px; }
-.sk-num { width: 48px; text-align: right; }
+.sk-num { width: 56px; } /* same as the character level box (left-aligned, so the number keeps clear of the arrows) */
 .sk-x { padding: 0 7px; }
 
 .sk-add { margin-top: 6px; }

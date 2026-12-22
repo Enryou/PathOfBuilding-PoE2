@@ -13,6 +13,50 @@ function tierText(tier) {
   if (tier === undefined || tier === null) return '';
   return tier > 0 ? `Tier ${tier}` : 'Tier 0 (not obtainable)';
 }
+// Vaal Orb outcomes on a skill gem: gain or lose a level, a socket or quality (poe2wiki "Gem" > Corruption), quality
+// by 1 to 3 either way. The quality change is stored by PoBrowser2 (daemon: qualityBase / qualityCorrupt) and applied on
+// top of the quality typed in the Quality box. Sockets aren't modelled; double corruption isn't offered.
+const CORRUPT_OPTIONS = [
+  ['none', 'Not corrupted'], ['plain', 'Corrupted'], ['lvl+', '+1 level'], ['lvl-', '-1 level'],
+  ['q+1', '+1 quality'], ['q+2', '+2 quality'], ['q+3', '+3 quality'],
+  ['q-1', '-1 quality'], ['q-2', '-2 quality'], ['q-3', '-3 quality'],
+];
+function corruptState(gem) {
+  if (!gem.corrupted) return 'none';
+  if (gem.corruptLevel > 0) return 'lvl+';
+  if (gem.corruptLevel < 0) return 'lvl-';
+  if (gem.qualityCorrupt) return `q${gem.qualityCorrupt > 0 ? '+' : ''}${gem.qualityCorrupt}`;
+  return 'plain';
+}
+function corruptSelect(gem, disabled, set) {
+  const cur = corruptState(gem);
+  return h('select', {
+    class: `sk-corrupt-sel${cur === 'none' ? '' : ' sk-corrupt'}`, disabled,
+    title: 'Vaal Orb outcome: +/-1 level, or quality +/-1 to 3 on top of the quality you typed',
+    onchange: (e) => {
+      const v = e.target.value;
+      set({
+        corrupted: v !== 'none',
+        corruptLevel: v === 'lvl+' ? 1 : v === 'lvl-' ? -1 : 0,
+        qualityCorrupt: v.startsWith('q') ? Number(v.slice(1)) : 0,
+      });
+    },
+  }, CORRUPT_OPTIONS.map(([v, label]) => h('option', { value: v, text: label, selected: v === cur })));
+}
+// Quality as shown in game: typed quality + corruption + quality from outside the gem (global modifiers such as
+// Gemling's, supports). It can go past 23 or below 0; PoB's calcs count negative quality as 0.
+function qualityResult(gem) {
+  const shown = gem.qualityBase + gem.qualityCorrupt + gem.qualityExternal;
+  if (shown === gem.qualityBase) return null;
+  const parts = [`typed ${gem.qualityBase}`];
+  if (gem.qualityCorrupt) parts.push(`corruption ${gem.qualityCorrupt > 0 ? '+' : ''}${gem.qualityCorrupt}`);
+  if (gem.qualityExternal) parts.push(`from outside the gem ${gem.qualityExternal > 0 ? '+' : ''}${gem.qualityExternal}`);
+  return h('span', {
+    class: `sk-qual-result${shown < 0 ? ' sk-tier0' : ''}`, text: `→ ${shown}`,
+    title: `${parts.join(', ')}${shown < 0 ? ' (calculated as 0)' : ''}`,
+  });
+}
+
 function tierCell(tier) {
   return h('span', {
     class: `sk-tier${tier > 0 ? '' : ' sk-tier0'}`, text: String(tier),
@@ -242,7 +286,7 @@ function gemTable(g) {
   if (!g.gems.length) return h('p', { class: 'muted', text: 'No gems' });
   return h('table', { class: 'sk-gems' },
     h('thead', null, h('tr', null,
-      h('th'), h('th', { text: 'Gem' }), h('th', { text: 'Level' }), h('th', { text: 'Quality' }),
+      h('th'), h('th', { text: 'Gem' }), h('th', { text: 'Level' }), h('th', { text: 'Quality' }), h('th', { text: 'Corrupt' }),
       h('th', { text: 'On' }), h('th', { text: 'Count' }), h('th'), h('th'))),
     h('tbody', null, g.gems.flatMap((gem) => {
       const key = impactKey(g, gem);
@@ -267,7 +311,6 @@ function gemRow(g, gem, impactKeyStr) {
   const extra = [];
   if (gem.support) extra.push(h('span', { class: 'sk-tag', text: 'support' }));
   if (gem.spirit) extra.push(h('span', { class: 'sk-tag', text: `${gem.spirit} spirit` }));
-  if (gem.corrupted) extra.push(h('span', { class: 'sk-tag sk-corrupt', text: gem.corruptLevel ? `corrupted ${gem.corruptLevel > 0 ? '+' : ''}${gem.corruptLevel}` : 'corrupted' }));
   return h('tr', { class: `${gem.enabled ? '' : 'sk-gem-off'}${gem.support ? ' sk-support' : ''}`, 'data-group': g.index, 'data-gem': gem.index },
     h('td', null, h('span', { class: 'sk-dot', style: { backgroundColor: gem.color } })),
     h('td', { class: 'sk-name' },
@@ -281,16 +324,19 @@ function gemRow(g, gem, impactKeyStr) {
       ? h('span', { class: 'sk-tier sk-fixed', text: 'L', title: 'Lineage support gem: no level and no tier (only dropped, never engraved)' })
       : gem.support && gem.tier !== undefined && gem.tier !== null
       ? tierCell(gem.tier)
-      : numInput(`${k}.level`, ident, gem.level, gem.locked, (v) => set({ level: v }))),
+      : numInput(`${k}.level`, ident, gem.level, gem.locked, (v) => set({ level: Math.max(1, v) }), { min: 1 })),
     // Support gems can't have quality in PoE2: show it read-only.
     h('td', null, gem.support
       ? h('span', { class: 'sk-tier sk-fixed', text: String(gem.quality), title: 'Support gems have no quality in PoE2' })
-      : numInput(`${k}.quality`, ident, gem.quality, gem.locked, (v) => set({ quality: v }))),
+      // The box holds the typed quality (Gemcutter's Prism: up to 20); corruption and outside quality show after it.
+      : h('span', { class: 'sk-qual' }, numInput(`${k}.quality`, ident, gem.qualityBase, gem.locked, (v) => set({ quality: Math.max(0, Math.min(v, 20)) }), { min: 0, max: 20 }), qualityResult(gem))),
+    // Skills granted by items, passives or Thorns aren't gems you can corrupt.
+    h('td', null, gem.support || gem.locked ? null : corruptSelect(gem, off, set)),
     h('td', null, h('input', {
       type: 'checkbox', class: 'sk-mut', checked: gem.enabled, disabled: gem.locked || off, title: 'Enabled',
       onchange: (e) => set({ enabled: e.target.checked }),
     })),
-    h('td', null, gem.count > 1 ? numInput(`${k}.count`, ident, gem.count, gem.locked, (v) => set({ count: v })) : null),
+    h('td', null, gem.count > 1 ? numInput(`${k}.count`, ident, gem.count, gem.locked, (v) => set({ count: Math.max(1, v) }), { min: 1 }) : null),
     h('td', null, impactButton(impactKeyStr, 'Δ', { title: 'What the build loses if this gem is disabled' })),
     h('td', null, h('button', {
       class: 'sk-x sk-mut', text: '×', disabled: gem.locked || off,
@@ -358,9 +404,13 @@ function commitIfDirty(input, onCommit) {
   onCommit(input.value);
 }
 
-// Not type=number: setSelectionRange throws on those, which would break caret restore.
-function numInput(key, ident, value, disabled, onCommit) {
-  const input = editInput(key, value, { inputmode: 'numeric', class: 'sk-num', disabled, 'data-ident': ident }, (text) => {
+// A native number input like the character level box (the browser draws the up/down arrows). setSelectionRange
+// throws on number inputs; captureFocus/restoreFocus already catch that.
+function numInput(key, ident, value, disabled, onCommit, limits = {}) {
+  const input = editInput(key, value, {
+    type: 'number', step: '1', min: limits.min, max: limits.max,
+    inputmode: 'numeric', class: 'sk-num', disabled, 'data-ident': ident,
+  }, (text) => {
     const v = Number(text.trim());
     if (text.trim() === '' || !Number.isFinite(v)) { input.value = String(value); return; }
     if (v !== value) onCommit(v);
