@@ -117,3 +117,7 @@ dialog menu { display: flex; justify-content: flex-end; gap: 8px; padding: 0; ma
 .sk-corrupt-sel.sk-corrupt { color: var(--bad); }
 .sk-qual { display: inline-flex; align-items: center; gap: 4px; white-space: nowrap; }
 .sk-qual-result { font-size: 12px; color: var(--magic, #8888ff); cursor: help; }
+.sk-filters { display: flex; flex-wrap: wrap; align-items: center; gap: 4px 10px; margin: 0 0 4px; font-size: 12px; }
+.sk-filter-toggle, .sk-filter-clear, .sk-filter-mode button { font-size: 12px; padding: 1px 6px; }
+.sk-filter-mode button.active { border-color: var(--claude); color: var(--claude); }
+.sk-filter select { font-size: 12px; max-width: 12em; }

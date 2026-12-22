@@ -86,6 +86,8 @@ const ui = {
   pasteError: '',
   // Autocomplete: only one picker can be open; `key` is its input's data-key.
   ac: { key: null, results: [], sel: -1, seq: 0, timer: null, els: null },
+  // Search filters per picker key: { open, mode: 'skill'|'support', weapon, maxTier, tag, keyword, color }
+  gemFilters: {},
   // "if removed" impact boxes, keyed by impactKey()
   impactOpen: new Set(),
   impactMore: new Set(),
@@ -455,6 +457,83 @@ function restoreFocus(el, f) {
 function gemRef(gem) { return gem.id ? { id: gem.id } : { name: gem.name }; }
 
 // `support`: undefined = all gems, false = active gems only.
+// ---------------------------------------------------------------- mouse-only search filters
+// An expandable panel above each gem search box. Skills: weapon, min gem level (game-data tier = Uncut Skill Gem
+// level that unlocks the gem), tag, keyword. Supports: colour, level (tier 1-5), tag, keyword. Picking a filter lists
+// the matches straight away; typed text narrows them further.
+let filterOptions = null; // gemFilterOptions, loaded once
+let filterOptionsLoading = null;
+function loadFilterOptions(rerender) {
+  if (filterOptions || filterOptionsLoading) return;
+  filterOptionsLoading = api('gemFilterOptions').then((o) => { filterOptions = o; rerender(); }, () => {}).finally(() => { filterOptionsLoading = null; });
+}
+function filterState(key, support) {
+  ui.gemFilters[key] = ui.gemFilters[key] || { open: false, mode: support ? 'support' : 'skill' };
+  return ui.gemFilters[key];
+}
+// Which kind a picker searches: fixed by the picker, or the panel's Skill/Support switch while filters are active.
+function pickerSupport(key, support) {
+  const f = ui.gemFilters[key];
+  if (support !== undefined || !f || !activeFilters(key)) return support;
+  return f.mode === 'support';
+}
+function activeFilters(key) {
+  const f = ui.gemFilters[key];
+  if (!f || !f.open) return null;
+  const out = {};
+  for (const k of f.mode === 'support' ? ['color', 'maxTier', 'tag', 'keyword'] : ['weapon', 'maxTier', 'tag', 'keyword']) {
+    if (f[k] !== undefined && f[k] !== '') out[k] = f[k];
+  }
+  return Object.keys(out).length ? out : null;
+}
+function filterPanel(key, support, els) {
+  const f = filterState(key, support);
+  const box = h('div', { class: 'sk-filters' });
+  const run = () => {
+    ui.ac.els = els;
+    const filters = activeFilters(key);
+    if (filters || els.input.value.trim()) search(key, els.input.value, pickerSupport(key, support), filters);
+    else closeAc();
+  };
+  const draw = () => {
+    const toggle = h('button', {
+      type: 'button', class: 'sk-filter-toggle', text: f.open ? 'Filters ▾' : 'Filters ▸',
+      onclick: () => { f.open = !f.open; draw(); run(); },
+    });
+    if (!f.open) { box.replaceChildren(toggle); return; }
+    if (!filterOptions) { loadFilterOptions(draw); box.replaceChildren(toggle, h('span', { class: 'muted', text: ' loading…' })); return; }
+    const opts = filterOptions[f.mode];
+    const select = (field, label, choices, toValue = (v) => v) => h('label', { class: 'sk-filter' }, label + ' ',
+      h('select', {
+        onchange: (e) => { const v = e.target.value; f[field] = v === '' ? undefined : toValue(v); run(); },
+      }, h('option', { value: '', text: 'Any' }),
+      choices.map(([v, text]) => h('option', { value: String(v), text, selected: String(f[field] ?? '') === String(v) }))));
+    const parts = [toggle];
+    if (support === undefined) {
+      parts.push(h('span', { class: 'sk-filter-mode' }, ['skill', 'support'].map((m) => h('button', {
+        type: 'button', class: f.mode === m ? 'active' : '', text: m === 'skill' ? 'Skill' : 'Support',
+        onclick: () => { if (f.mode !== m) { f.mode = m; f.tag = undefined; f.keyword = undefined; f.maxTier = undefined; draw(); run(); } },
+      }))));
+    }
+    if (f.mode === 'skill') {
+      parts.push(select('weapon', 'Weapon', opts.weapons.map((w) => [w, w === 'None' ? 'Unarmed' : w])));
+      parts.push(select('maxTier', 'Min gem level', opts.tiers.map((n) => [n, `≤ ${n}`]), Number));
+    } else {
+      parts.push(select('color', 'Colour', [[1, 'Red (Str)'], [2, 'Green (Dex)'], [3, 'Blue (Int)']], Number));
+      parts.push(select('maxTier', 'Level', opts.tiers.map((n) => [n, `≤ ${n}`]), Number));
+    }
+    parts.push(select('tag', 'Tag', opts.tags.map((tg) => [tg.key, tg.label])));
+    parts.push(select('keyword', 'Keyword', opts.keywords.map((w) => [w, w])));
+    parts.push(h('button', {
+      type: 'button', class: 'sk-filter-clear', text: 'Clear',
+      onclick: () => { for (const k of ['weapon', 'maxTier', 'tag', 'keyword', 'color']) f[k] = undefined; draw(); run(); },
+    }));
+    box.replaceChildren(...parts);
+  };
+  draw();
+  return box;
+}
+
 function gemPicker(key, placeholder, support, onPick, ident) {
   const input = h('input', { type: 'text', class: 'sk-ac-input', 'data-key': key, 'data-ident': ident, placeholder, autocomplete: 'off' });
   input.spellcheck = false;
@@ -465,7 +544,7 @@ function gemPicker(key, placeholder, support, onPick, ident) {
   input.addEventListener('input', () => {
     input.dataset.dirty = '1';
     ui.ac.els = els;
-    search(key, input.value, support);
+    search(key, input.value, pickerSupport(key, support), activeFilters(key));
   });
   input.addEventListener('focus', () => {
     if (ui.ac.key !== key) closeAc();
@@ -487,18 +566,20 @@ function gemPicker(key, placeholder, support, onPick, ident) {
       else if (input.value.trim()) pick(els, { name: input.value.trim() }); // let the daemon resolve/explain
     }
   });
-  return h('div', { class: 'sk-ac' }, input, list);
+  return h('div', { class: 'sk-ac' }, filterPanel(key, support, els), input, list);
 }
 
-function search(key, q, support) {
+function search(key, q, support, filters) {
   const ac = ui.ac;
   clearTimeout(ac.timer);
   ac.key = key;
   const seq = ++ac.seq;
-  if (!q.trim()) { ac.results = []; ac.sel = -1; drawAcList(); return; }
+  if (!q.trim() && !filters) { ac.results = []; ac.sel = -1; drawAcList(); return; }
   ac.timer = setTimeout(async () => {
     let res;
-    try { res = await api('searchGems', support === undefined ? { q, limit: 30 } : { q, support, limit: 30 }); } catch { return; }
+    const args = { q, limit: filters ? 80 : 30, ...(filters || {}) };
+    if (support !== undefined) args.support = support;
+    try { res = await api('searchGems', args); } catch { return; }
     if (seq !== ac.seq || ac.key !== key) return; // a newer query or another picker took over
     ac.results = res;
     ac.sel = res.length ? 0 : -1;
@@ -534,7 +615,8 @@ function drawAcList() {
       role: 'option', class: `${gem.support ? 'sk-ac-support' : 'sk-ac-active'}${i === ac.sel ? ' sel' : ''}`,
       onmousedown: (e) => { e.preventDefault(); pick(els, gem); }, // mousedown + preventDefault keeps focus in the input
     },
-    h('span', { class: 'sk-ac-name', text: gem.name }),
+    // Name in the gem's attribute colour (red Str, green Dex, blue Int), as in the gem rows.
+    h('span', { class: 'sk-ac-name', style: { color: gem.color }, text: gem.name }),
     h('span', { class: 'sk-ac-meta', text: [gem.support ? 'Support' : gem.gemType, gem.lineage ? 'Lineage' : '', tierText(gem.tier), gem.spirit ? `${gem.spirit} spirit` : '', gem.tagString].filter(Boolean).join(' · ') }));
     return li;
   }));

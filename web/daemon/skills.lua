@@ -184,13 +184,31 @@ local function usableGem(gem)
 	return not ge.fromItem and not ge.fromTree and not ge.legacy and not ge.hideFromSideBar
 end
 
--- Ranked gem search: 0 exact, 1 prefix, 2 word prefix, 3 contains, 4 tag.
-local function searchGems(q, support, limit)
+-- Filters for mouse-only gem search. Keywords: game terms looked up in the gem description (whole words).
+local FILTER_KEYWORDS = { "Fire", "Cold", "Lightning", "Chaos", "Physical", "Elemental", "Thorns", "Block", "Armour",
+	"Evasion", "Energy Shield", "Life", "Mana", "Spirit", "Minion", "Companion", "Totem", "Curse", "Aura", "Herald", "Mark",
+	"Projectile", "Area", "Duration", "Bleed", "Poison", "Ignite", "Shock", "Freeze", "Chill", "Stun", "Critical",
+	"Charge", "Warcry", "Banner", "Trap", "Mine", "Trigger", "Channel", "Grenade", "Remnant", "Surface", "Leech",
+	"Rage", "Glory", "Presence", "Break Armour", "Ailment", "Corpse", "Shield", "Movement" }
+local function hasWord(text, word)
+	return (" " .. text:lower():gsub("[^%w ]", " ") .. " "):find(" " .. word:lower() .. "[s]? ") ~= nil
+end
+local function gemMatchesFilters(gem, f)
+	local ge = gem.grantedEffect
+	if f.weapon and not (ge.weaponTypes and ge.weaponTypes[f.weapon]) then return false end
+	if f.maxTier and not ((gem.Tier or 0) > 0 and gem.Tier <= f.maxTier) then return false end
+	if f.color and ge.color ~= f.color then return false end
+	if f.tag and not gem.tags[f.tag] then return false end
+	if f.keyword and not hasWord(ge.description or "", f.keyword) then return false end
+	return true
+end
+-- Ranked gem search: 0 exact, 1 prefix, 2 word prefix, 3 contains, 4 tag. With filters and no text, every match (by name).
+local function searchGems(q, support, limit, filters)
 	local lower = (q or ""):lower():gsub("^%s+", ""):gsub("%s+$", "")
 	local hits = {}
 	for id, gem in pairs(build.data.gems) do
 		local ge = gem.grantedEffect
-		if usableGem(gem) and (support == nil or (ge.support == true) == support) then
+		if usableGem(gem) and (support == nil or (ge.support == true) == support) and (not filters or gemMatchesFilters(gem, filters)) then
 			local name = gem.name:lower()
 			local rank
 			if lower == "" or name == lower then rank = 0
@@ -220,6 +238,8 @@ local function searchGems(q, support, limit)
 			naturalMaxLevel = gem.naturalMaxLevel, spirit = lvl.spiritReservationFlat,
 			-- Game-data support tier (shown in PoB's gem tooltip, GemTooltip.lua:66); 0 = never drops.
 			tier = ge.support and not ge.isLineage and gem.Tier or nil,
+			-- Attribute colour, as PoB colours gems (SkillsTab.lua:1389): 1 Str/red, 2 Dex/green, 3 Int/blue.
+			color = colorHex(({ colorCodes.STRENGTH, colorCodes.DEXTERITY, colorCodes.INTELLIGENCE })[ge.color] or colorCodes.NORMAL),
 		}
 	end
 	return out
@@ -511,11 +531,59 @@ ctx.register("setGem", function(args)
 		name .. " " .. table.concat(changes, ", ")
 end, { mutates = true })
 
+local function checkFilters(args)
+	local f = {}
+	if args.weapon ~= nil then
+		if type(args.weapon) ~= "string" or #args.weapon > 40 then error("weapon must be a weapon type name", 0) end
+		f.weapon = args.weapon
+	end
+	if args.maxTier ~= nil then f.maxTier = checkInt(args.maxTier, "maxTier", 1, 40) end
+	if args.color ~= nil then f.color = checkInt(args.color, "color", 1, 3) end
+	if args.tag ~= nil then
+		if type(args.tag) ~= "string" or not args.tag:match("^[%w_]+$") then error("tag must be a gem tag", 0) end
+		f.tag = args.tag
+	end
+	if args.keyword ~= nil then
+		if type(args.keyword) ~= "string" or #args.keyword > 40 or args.keyword:find("%c") then error("keyword must be a short word", 0) end
+		f.keyword = args.keyword
+	end
+	return next(f) and f or nil
+end
+
+-- Choices for the search filters, from the gems the search can return (lists are sorted; tags as {key, label}).
+local filterOptionsCache
+ctx.register("gemFilterOptions", function()
+	if filterOptionsCache then return filterOptionsCache end
+	local out = {}
+	for _, kind in ipairs({ "skill", "support" }) do
+		local weapons, tiers, tags, words = {}, {}, {}, {}
+		for _, gem in pairs(build.data.gems) do
+			local ge = gem.grantedEffect
+			if usableGem(gem) and (ge.support == true) == (kind == "support") and not ge.isLineage then
+				for w in pairs(ge.weaponTypes or {}) do weapons[w] = true end
+				if (gem.Tier or 0) > 0 then tiers[gem.Tier] = true end
+				for tag, on in pairs(gem.tags or {}) do if on == true then tags[tag] = true end end
+				for _, word in ipairs(FILTER_KEYWORDS) do if hasWord(ge.description or "", word) then words[word] = true end end
+			end
+		end
+		local function keys(set, cmp) local l = {} for k in pairs(set) do l[#l + 1] = k end table.sort(l, cmp) return l end
+		local tagList = {}
+		for _, tag in ipairs(keys(tags)) do
+			if tag ~= "support" and tag ~= "grants_active_skill" then
+				tagList[#tagList + 1] = { key = tag, label = (tag:gsub("_", " "):gsub("^%l", string.upper)) }
+			end
+		end
+		out[kind] = { weapons = keys(weapons), tiers = keys(tiers), tags = tagList, keywords = keys(words) }
+	end
+	filterOptionsCache = out
+	return out
+end)
+
 ctx.register("searchGems", function(args)
 	local limit = math.max(1, math.min(tonumber(args.limit) or 30, 500))
 	local support = args.support
 	if support ~= nil and type(support) ~= "boolean" then error("'support' must be true or false", 0) end
-	return searchGems(args.q and tostring(args.q) or "", support, limit)
+	return searchGems(args.q and tostring(args.q) or "", support, limit, checkFilters(args))
 end)
 
 ---------------------------------------------------------------- removal impact (read-only)
