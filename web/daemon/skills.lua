@@ -184,22 +184,79 @@ local function usableGem(gem)
 	return not ge.fromItem and not ge.fromTree and not ge.legacy and not ge.hideFromSideBar
 end
 
--- Filters for mouse-only gem search. Keywords: game terms looked up in the gem description (whole words).
-local FILTER_KEYWORDS = { "Fire", "Cold", "Lightning", "Chaos", "Physical", "Elemental", "Thorns", "Block", "Armour",
-	"Evasion", "Energy Shield", "Life", "Mana", "Spirit", "Minion", "Companion", "Totem", "Curse", "Aura", "Herald", "Mark",
-	"Projectile", "Area", "Duration", "Bleed", "Poison", "Ignite", "Shock", "Freeze", "Chill", "Stun", "Critical",
-	"Charge", "Warcry", "Banner", "Trap", "Mine", "Trigger", "Channel", "Grenade", "Remnant", "Surface", "Leech",
-	"Rage", "Glory", "Presence", "Break Armour", "Ailment", "Corpse", "Shield", "Movement" }
-local function hasWord(text, word)
-	return (" " .. text:lower():gsub("[^%w ]", " ") .. " "):find(" " .. word:lower() .. "[s]? ") ~= nil
+-- Filters for mouse-only gem search. Tags: the gem's visible tag list (tagString, e.g. "Attack, Melee, Strike, AoE").
+-- Keywords: the capitalised game terms in its description (PoB's descriptions carry no keyword markup; the game
+-- capitalises its terms: "Block", "Bleeding", "Fully Breaking", "Armour"), found mid-sentence.
+local function tagList(gem)
+	local out = {}
+	for tag in ((gem.tagString or "") .. ","):gmatch("%s*([^,]-)%s*,") do if tag ~= "" then out[#out + 1] = tag end end
+	return out
+end
+local KEYWORD_STOP = {}
+for w in ("The This These That Those When While Each Every You Your Does Do Can Cannot After Also Only However "
+	.. "Alternatively For Non Using Holding Targeting Targets Highlights Supported Supports Modifier Unique Limit Damage "
+	.. "Skill Skills Spell Spells Attack Attacks If Then It Its Is Are All Any Has Have Gain Gains Deal Deals Hit Hits "
+	.. "Hitting Enemies Enemy Allies Ally Target Releasing Reusing Dealing Consume Consumes Consuming Can't Instead"):gmatch("%S+") do
+	KEYWORD_STOP[w] = true
+end
+local VOWEL = { a = true, e = true, i = true, o = true, u = true }
+-- Base form of a phrase's last word: Stunned/Stunning/Stuns -> Stun, Ignited/Igniting -> Ignite, Strikes -> Strike.
+local function baseForm(phrase, known)
+	local head, last = phrase:match("^(.- ?)(%a+)$")
+	if not last then return phrase end
+	local cands = {}
+	local stem = last:match("^(.-)ing$") or last:match("^(.-)ed$")
+	if stem and #stem >= 3 then
+		cands[#cands + 1] = stem
+		if stem:sub(-1) == stem:sub(-2, -2) then cands[#cands + 1] = stem:sub(1, -2) end -- Stunn -> Stun
+		cands[#cands + 1] = stem .. "e" -- Ignit -> Ignite
+	end
+	local single = last:match("^(.-)s$")
+	if single and #single >= 3 and not last:match("ss$") then cands[#cands + 1] = single end
+	for _, c in ipairs(cands) do if known[head .. c] then return head .. c end end
+	return phrase
+end
+-- Keyword phrases of one description: runs of capitalised words (at most 3) after each sentence's first word,
+-- without filler words or a trailing "Skill(s)".
+local function descKeywords(text)
+	local found = {}
+	for sentence in ((text or "") .. "."):gmatch("([^%.!%?]+)[%.!%?]") do
+		local words, run = {}, {}
+		for w in sentence:gmatch("[%a'%-]+") do words[#words + 1] = w end
+		local function flush()
+			while #run > 0 and (KEYWORD_STOP[run[#run]]) do run[#run] = nil end
+			while #run > 0 and KEYWORD_STOP[run[1]] do table.remove(run, 1) end
+			if #run > 0 and #run <= 3 then found[table.concat(run, " ")] = true end
+			run = {}
+		end
+		for i = 2, #words do
+			local w = words[i]:gsub("'s$", "")
+			if w:match("^%u") and not KEYWORD_STOP[w] then run[#run + 1] = w else flush() end
+		end
+		flush()
+	end
+	return found
+end
+local keywordBase -- phrase -> base form, built with the filter options
+local function gemKeywords(gem)
+	if not gem.pobrowserKeywords then
+		local set = {}
+		for phrase in pairs(descKeywords(gem.grantedEffect.description)) do set[keywordBase and keywordBase[phrase] or phrase] = true end
+		gem.pobrowserKeywords = set
+	end
+	return gem.pobrowserKeywords
 end
 local function gemMatchesFilters(gem, f)
 	local ge = gem.grantedEffect
 	if f.weapon and not (ge.weaponTypes and ge.weaponTypes[f.weapon]) then return false end
 	if f.maxTier and not ((gem.Tier or 0) > 0 and gem.Tier <= f.maxTier) then return false end
 	if f.color and ge.color ~= f.color then return false end
-	if f.tag and not gem.tags[f.tag] then return false end
-	if f.keyword and not hasWord(ge.description or "", f.keyword) then return false end
+	if f.tag then
+		local ok = false
+		for _, tag in ipairs(tagList(gem)) do if tag == f.tag then ok = true end end
+		if not ok then return false end
+	end
+	if f.keyword and not gemKeywords(gem)[f.keyword] then return false end
 	return true
 end
 -- Ranked gem search: 0 exact, 1 prefix, 2 word prefix, 3 contains, 4 tag. With filters and no text, every match (by name).
@@ -540,7 +597,7 @@ local function checkFilters(args)
 	if args.maxTier ~= nil then f.maxTier = checkInt(args.maxTier, "maxTier", 1, 40) end
 	if args.color ~= nil then f.color = checkInt(args.color, "color", 1, 3) end
 	if args.tag ~= nil then
-		if type(args.tag) ~= "string" or not args.tag:match("^[%w_]+$") then error("tag must be a gem tag", 0) end
+		if type(args.tag) ~= "string" or #args.tag > 40 or not args.tag:match("^[%w %-]+$") then error("tag must be a gem tag", 0) end
 		f.tag = args.tag
 	end
 	if args.keyword ~= nil then
@@ -552,7 +609,7 @@ end
 
 -- Choices for the search filters, from the gems the search can return (lists are sorted; tags as {key, label}).
 local filterOptionsCache
-ctx.register("gemFilterOptions", function()
+local function filterOptions()
 	if filterOptionsCache then return filterOptionsCache end
 	local out = {}
 	for _, kind in ipairs({ "skill", "support" }) do
@@ -562,28 +619,34 @@ ctx.register("gemFilterOptions", function()
 			if usableGem(gem) and (ge.support == true) == (kind == "support") and not ge.isLineage then
 				for w in pairs(ge.weaponTypes or {}) do weapons[w] = true end
 				if (gem.Tier or 0) > 0 then tiers[gem.Tier] = true end
-				for tag, on in pairs(gem.tags or {}) do if on == true then tags[tag] = true end end
-				for _, word in ipairs(FILTER_KEYWORDS) do if hasWord(ge.description or "", word) then words[word] = true end end
+				for _, tag in ipairs(tagList(gem)) do if tag ~= "Support" and tag ~= "Lineage" then tags[tag] = true end end
+				for phrase in pairs(descKeywords(ge.description)) do words[phrase] = (words[phrase] or 0) + 1 end
 			end
 		end
-		local function keys(set, cmp) local l = {} for k in pairs(set) do l[#l + 1] = k end table.sort(l, cmp) return l end
-		local tagList = {}
-		for _, tag in ipairs(keys(tags)) do
-			if tag ~= "support" and tag ~= "grants_active_skill" then
-				tagList[#tagList + 1] = { key = tag, label = (tag:gsub("_", " "):gsub("^%l", string.upper)) }
-			end
+		-- Merge word forms into their base (Stunned/Stunning -> Stun); keep terms used by at least two gems.
+		keywordBase = keywordBase or {}
+		for phrase, n in pairs(words) do
+			local base = baseForm(phrase, words)
+			keywordBase[phrase] = base
+			if base ~= phrase then words[base] = words[base] + n words[phrase] = nil end
 		end
-		out[kind] = { weapons = keys(weapons), tiers = keys(tiers), tags = tagList, keywords = keys(words) }
+		local kw = {}
+		for phrase, n in pairs(words) do if n >= 2 then kw[phrase] = true end end
+		local function keys(set) local l = {} for k in pairs(set) do l[#l + 1] = k end table.sort(l) return l end
+		out[kind] = { weapons = keys(weapons), tiers = keys(tiers), tags = keys(tags), keywords = keys(kw) }
 	end
 	filterOptionsCache = out
 	return out
-end)
+end
+ctx.register("gemFilterOptions", filterOptions)
 
 ctx.register("searchGems", function(args)
 	local limit = math.max(1, math.min(tonumber(args.limit) or 30, 500))
 	local support = args.support
 	if support ~= nil and type(support) ~= "boolean" then error("'support' must be true or false", 0) end
-	return searchGems(args.q and tostring(args.q) or "", support, limit, checkFilters(args))
+	local filters = checkFilters(args)
+	if filters and filters.keyword then filterOptions() end -- builds keywordBase, which keyword matching uses
+	return searchGems(args.q and tostring(args.q) or "", support, limit, filters)
 end)
 
 ---------------------------------------------------------------- removal impact (read-only)

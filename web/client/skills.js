@@ -522,7 +522,7 @@ function filterPanel(key, support, els) {
       parts.push(select('color', 'Colour', [[1, 'Red (Str)'], [2, 'Green (Dex)'], [3, 'Blue (Int)']], Number));
       parts.push(select('maxTier', 'Level', opts.tiers.map((n) => [n, `≤ ${n}`]), Number));
     }
-    parts.push(select('tag', 'Tag', opts.tags.map((tg) => [tg.key, tg.label])));
+    parts.push(select('tag', 'Tag', opts.tags.map((tg) => [tg, tg])));
     parts.push(select('keyword', 'Keyword', opts.keywords.map((w) => [w, w])));
     parts.push(h('button', {
       type: 'button', class: 'sk-filter-clear', text: 'Clear',
