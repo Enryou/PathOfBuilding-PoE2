@@ -43,6 +43,18 @@ function corruptSelect(gem, disabled, set) {
     },
   }, CORRUPT_OPTIONS.map(([v, label]) => h('option', { value: v, text: label, selected: v === cur })));
 }
+// Level the calcs use: typed level + corruption + "+X to Level of ... Skills" (gear, tree) + levels from supports,
+// split the way PoB's gem tooltip does.
+function levelResult(gem) {
+  if (gem.support || !gem.levelTotal || gem.levelTotal === gem.level) return null;
+  const corrupt = gem.corrupted ? gem.corruptLevel || 0 : 0;
+  const supports = gem.levelTotal - gem.level - corrupt - gem.levelGlobal;
+  const parts = [`typed ${gem.level}`];
+  if (corrupt) parts.push(`corruption ${corrupt > 0 ? '+' : ''}${corrupt}`);
+  if (gem.levelGlobal) parts.push(`gear and other modifiers ${gem.levelGlobal > 0 ? '+' : ''}${gem.levelGlobal}`);
+  if (supports) parts.push(`supports ${supports > 0 ? '+' : ''}${supports}`);
+  return h('span', { class: 'sk-qual-result', text: `→ ${gem.levelTotal}`, title: parts.join(', ') });
+}
 // Quality as shown in game: typed quality + corruption + quality from outside the gem (global modifiers such as
 // Gemling's, supports). It can go past 23 or below 0; PoB's calcs count negative quality as 0.
 function qualityResult(gem) {
@@ -324,7 +336,7 @@ function gemRow(g, gem, impactKeyStr) {
       ? h('span', { class: 'sk-tier sk-fixed', text: 'L', title: 'Lineage support gem: no level and no tier (only dropped, never engraved)' })
       : gem.support && gem.tier !== undefined && gem.tier !== null
       ? tierCell(gem.tier)
-      : numInput(`${k}.level`, ident, gem.level, gem.locked, (v) => set({ level: Math.max(1, v) }), { min: 1 })),
+      : h('span', { class: 'sk-qual' }, numInput(`${k}.level`, ident, gem.level, gem.locked, (v) => set({ level: Math.max(1, v) }), { min: 1 }), levelResult(gem))),
     // Support gems can't have quality in PoE2: show it read-only.
     h('td', null, gem.support
       ? h('span', { class: 'sk-tier sk-fixed', text: String(gem.quality), title: 'Support gems have no quality in PoE2' })

@@ -811,6 +811,21 @@ ctx.provideState("skills", function()
 				-- Quality: base typed by the user, Vaal quality change, and quality from outside the gem
 				-- (global modifiers such as Gemling's, supports) that PoB's calc adds (displayEffect.quality).
 				qualityBase = gem.qualityBase or gem.quality or 0, qualityCorrupt = gem.qualityCorrupt or 0,
+				-- Level the calcs use, split like PoB's gem tooltip (GemTooltip.lua:69-102): typed level, corruption,
+				-- "+X to Level of ... Skills" from gear/tree (GemProperty level mods) and levels from supports.
+				levelTotal = (function()
+					local de = (g.enabled ~= false or gi == build.mainSocketGroup) and gem.displayEffect or nil
+					local corrupt = gem.corruptLevel or 0
+					return math.max(de and de.level or 0, (gem.level or 0) + corrupt)
+				end)(),
+				levelGlobal = (function()
+					local de = (g.enabled ~= false or gi == build.mainSocketGroup) and gem.displayEffect or nil
+					local n = 0
+					for _, prop in ipairs(de and de.gemPropertyInfo or {}) do
+						if prop.value and prop.value.key == "level" and prop.value.value then n = n + prop.value.value end
+					end
+					return n
+				end)(),
 				-- displayEffect is only refreshed for enabled or main groups (CalcSetup.lua:2329); otherwise it is stale.
 				qualityExternal = (g.enabled ~= false or gi == build.mainSocketGroup) and gem.displayEffect and gem.displayEffect.quality
 					and (gem.displayEffect.quality - (gem.quality or 0)) or 0,
