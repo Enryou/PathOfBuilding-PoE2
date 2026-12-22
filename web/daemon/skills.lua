@@ -147,6 +147,8 @@ local function searchGems(q, support, limit)
 			gemType = gem.gemType, tagString = gem.tagString,
 			reqStr = gem.reqStr, reqDex = gem.reqDex, reqInt = gem.reqInt,
 			naturalMaxLevel = gem.naturalMaxLevel, spirit = lvl.spiritReservationFlat,
+			-- Game-data support tier (shown in PoB's gem tooltip, GemTooltip.lua:66); 0 = never drops.
+			tier = ge.support and not ge.isLineage and gem.Tier or nil,
 		}
 	end
 	return out
@@ -514,6 +516,37 @@ local function recordTooltip(fill)
 end
 
 -- The gem card PoB shows when hovering a gem in the Skills tab (GemSelectControl -> GemTooltip.AddGemTooltip).
+-- Quality stats of a skill gem as "current (0 - at 20 quality)", e.g. "Fires +1 (0 - 2) additional Projectiles".
+-- Same approach as PoB's addQualityRangeInfo (GemTooltip.lua:278), which PoB uses only for passive-tree skills:
+-- describe the stat at 20 quality, then put the current value and the 0-20 range in place of its number.
+local function addQualityRanges(tt, gem)
+	local ge0 = gem.gemData.grantedEffect
+	if ge0.support then return end
+	local quality = gem.quality or 0
+	local header = false
+	for _, ge in ipairs({ ge0, unpack(gem.gemData.additionalGrantedEffects or {}) }) do
+		for _, qs in ipairs(ge.qualityStats or {}) do
+			local stat, per = qs[1], qs[2]
+			local statSet = ge.statSets and (ge.statSets[((qs[3] and qs[3][1]) or 0) + 1] or ge.statSets[1])
+			if stat and per and statSet then
+				local maxLines = build.data.describeStats({ [stat] = 20 * per }, statSet.statDescriptionScope, true)
+				local curLines = quality * per ~= 0 and build.data.describeStats({ [stat] = quality * per }, statSet.statDescriptionScope, true) or {}
+				for i, line in ipairs(maxLines) do
+					local cur = curLines[i] and curLines[i]:match("[%+%-]?(%d+%.?%d*)") or "0"
+					line = line:gsub("([%+%-]?)(%d+%.?%d*)", function(sign, num)
+						return (tonumber(cur) == 0 and "" or sign) .. cur .. " (0 - " .. (sign == "-" and "-" or "") .. num .. ")"
+					end, 1)
+					if not header then
+						tt:AddSeparator(10) -- the separator marks the quality section; the card's top part already shows the quality
+						header = true
+					end
+					tt:AddLine(16, colorCodes.MAGIC .. line)
+				end
+			end
+		end
+	end
+end
+
 ctx.register("gemTooltip", function(args)
 	local g, gi = findGroup(args.group)
 	local gem, j = findGem(g, args.gem)
@@ -527,7 +560,7 @@ ctx.register("gemTooltip", function(args)
 		local lvl = ge.levels and ge.levels[level]
 		if lvl then saved[#saved + 1] = { lvl, lvl.spiritReservationFlat, lvl.spiritReservationPercent } end
 	end
-	local ok, lines = pcall(recordTooltip, function(tt) GemTooltip.AddGemTooltip(tt, build, gem) end)
+	local ok, lines = pcall(recordTooltip, function(tt) GemTooltip.AddGemTooltip(tt, build, gem) addQualityRanges(tt, gem) end)
 	for _, s in ipairs(saved) do s[1].spiritReservationFlat, s[1].spiritReservationPercent = s[2], s[3] end
 	if not ok then error(lines, 0) end
 	return { rev = ctx.rev, group = gi, gem = j, name = gemName(gem), lines = lines }
@@ -673,6 +706,8 @@ ctx.provideState("skills", function()
 				support = (ge and ge.support) == true, color = colorHex(gem.color),
 				errMsg = gem.errMsg, locked = isLockedGem(g, j), reqLevel = gem.reqLevel,
 				spirit = lvl and lvl.spiritReservationFlat or nil,
+				tier = ge and ge.support and not ge.isLineage and gem.gemData and gem.gemData.Tier or nil,
+				lineage = (ge and ge.support and ge.isLineage) == true,
 			}
 		end
 		local active = {}

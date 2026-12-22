@@ -4,6 +4,24 @@
 import { h, api, act, refresh, colorText } from './app.js';
 import { impactBox, pruneImpactCache, flashEl } from './items.js';
 
+// Support gem tier from the game data (PoB shows it in its gem tooltip). The tier is not the I/II/III in the name:
+// Barbs I is tier 3, Barbs II tier 5. Uncut Support Gems have levels 1-5 (poe2wiki: Uncut Support Gem).
+// verify this: tier N = engraved from an Uncut Support Gem of level N or higher (not stated by the wiki or PoB).
+// Tier 0 = drop-disabled gem (PoB's exporter: "gems that never drop"): not obtainable, neither dropped nor engraved
+// (e.g. Frantic Rapid Attacks, formerly Rapid Attacks III, removed in 1.0).
+function tierText(tier) {
+  if (tier === undefined || tier === null) return '';
+  return tier > 0 ? `Tier ${tier}` : 'Tier 0 (not obtainable)';
+}
+function tierCell(tier) {
+  return h('span', {
+    class: `sk-tier${tier > 0 ? '' : ' sk-tier0'}`, text: String(tier),
+    title: tier > 0
+      ? `Support gem tier ${tier} (game data): engraved from an Uncut Support Gem of level ${tier} or higher`
+      : 'Tier 0 in the game data: drop disabled, so the gem cannot be obtained (not dropped and not engraved from an Uncut Support Gem)',
+  });
+}
+
 const WEAPON_SETS = ['Both', 'Set 1', 'Set 2'];
 
 const ui = {
@@ -258,8 +276,16 @@ function gemRow(g, gem, impactKeyStr) {
         title: 'Show the gem card', 'data-key': `card|${impactKeyStr}`, onclick: () => toggleSet(ui.cardOpen, impactKeyStr),
       }), ...extra,
       gem.errMsg ? h('div', { class: 'error sk-err', text: gem.errMsg }) : null),
-    h('td', null, numInput(`${k}.level`, ident, gem.level, gem.locked, (v) => set({ level: v }))),
-    h('td', null, numInput(`${k}.quality`, ident, gem.quality, gem.locked, (v) => set({ quality: v }))),
+    // Support gems don't level in PoE2: their Level cell shows the support tier instead (read-only).
+    h('td', null, gem.support && gem.lineage
+      ? h('span', { class: 'sk-tier sk-fixed', text: 'L', title: 'Lineage support gem: no level and no tier (only dropped, never engraved)' })
+      : gem.support && gem.tier !== undefined && gem.tier !== null
+      ? tierCell(gem.tier)
+      : numInput(`${k}.level`, ident, gem.level, gem.locked, (v) => set({ level: v }))),
+    // Support gems can't have quality in PoE2: show it read-only.
+    h('td', null, gem.support
+      ? h('span', { class: 'sk-tier sk-fixed', text: String(gem.quality), title: 'Support gems have no quality in PoE2' })
+      : numInput(`${k}.quality`, ident, gem.quality, gem.locked, (v) => set({ quality: v }))),
     h('td', null, h('input', {
       type: 'checkbox', class: 'sk-mut', checked: gem.enabled, disabled: gem.locked || off, title: 'Enabled',
       onchange: (e) => set({ enabled: e.target.checked }),
@@ -447,7 +473,7 @@ function drawAcList() {
       onmousedown: (e) => { e.preventDefault(); pick(els, gem); }, // mousedown + preventDefault keeps focus in the input
     },
     h('span', { class: 'sk-ac-name', text: gem.name }),
-    h('span', { class: 'sk-ac-meta', text: [gem.support ? 'Support' : gem.gemType, gem.lineage ? 'Lineage' : '', gem.spirit ? `${gem.spirit} spirit` : '', gem.tagString].filter(Boolean).join(' · ') }));
+    h('span', { class: 'sk-ac-meta', text: [gem.support ? 'Support' : gem.gemType, gem.lineage ? 'Lineage' : '', tierText(gem.tier), gem.spirit ? `${gem.spirit} spirit` : '', gem.tagString].filter(Boolean).join(' · ') }));
     return li;
   }));
   const sel = els.list.children[ac.sel];
