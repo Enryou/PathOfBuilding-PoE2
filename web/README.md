@@ -26,7 +26,7 @@ Open the URL it prints (`http://127.0.0.1:49190/#t=…`). The token in the URL f
 `PoBrowser2-<version>-linux-x64.tar.gz` and `PoBrowser2-<version>-windows-x64.zip` contain everything needed: PoB's `src/` and `runtime/`, `web/`, Node.js, LuaJIT and lua-utf8. Unpack and run `start.sh` (Linux) or `start.cmd` (Windows); it opens the page in your browser (set `POB_WEB_OPEN=0` to only print the URL, `POB_WEB_PORT` for another port). Your builds, tokens and pathofexile.com sign-in are kept in `web/.state` inside the unpacked folder.
 
 - Windows: unpack under your own user folder. Windows ignores the owner-only file modes used on Linux, so `web\.state` is only as private as the folder it is in. The executables are not code-signed, so SmartScreen may ask before running them.
-- Opening the browser passes the page URL, with its token, on the browser's command line, which other local users can read on Linux (`/proc/<pid>/cmdline`, unless `/proc` is mounted with `hidepid`). On a shared machine set `POB_WEB_OPEN=0` and open the printed URL yourself.
+- The launchers open the browser with a single-use launch code (`#c=…`), not the page token: a command line is readable by other local users on Linux (`/proc/<pid>/cmdline`). The page trades the code for the token once (`POST /api/claim`); after that, or after 60 s, the code is useless. A local user polling the process list could still claim it in that first moment; your page would then say "no token" and you open the printed URL instead.
 - The tree art converter `web/bin/build-art` still needs python3, Pillow and zstd; without it the tree is drawn as vector shapes.
 
 The archives are built by `.github/workflows/pobrowser2.yml` on every push to `web-ui`; a `pobrowser2-v<version>` tag also creates a draft release with both archives and `SHA256SUMS.txt`. Pinned versions are in `web/pkg/versions.env`. To build the Linux archive locally (needs Docker):
@@ -82,7 +82,7 @@ web/bin/pob importCode '{"code": "https://pobb.in/<id>"}'
 ## Security model
 
 - Binds `127.0.0.1` only.
-- Every `/api` request needs a per-run random token in the `X-PoB-Token` header (no cookies, so no ambient CSRF).
+- Every `/api` request needs a per-run random token in the `X-PoB-Token` header (no cookies, so no ambient CSRF). The one exception is `POST /api/claim`, which trades the launchers' single-use launch code for the page token.
 - `Host` must be `127.0.0.1:<port>` or `localhost:<port>` (blocks DNS rebinding); a foreign `Origin` is rejected.
 - `eval` (arbitrary Lua) needs the admin token, which never reaches the page.
 - Untrusted text from builds (item names, mods) is only inserted with `textContent`; a strict CSP blocks inline scripts.

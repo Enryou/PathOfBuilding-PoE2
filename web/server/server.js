@@ -379,6 +379,8 @@ async function handleRequest(req, res) {
     return serveStatic(req, res);
   }
 
+  if (url.pathname === '/api/claim' && req.method === 'POST') return claimLaunchCode(req, res);
+
   const role = roleFor(req);
   if (!role) return send(res, 401, { ok: false, error: 'missing or bad X-PoB-Token' });
 
@@ -431,10 +433,28 @@ async function handleRequest(req, res) {
   return send(res, 404, { ok: false, error: 'unknown endpoint' });
 }
 
+// The browser is opened with a single-use launch code instead of the UI token: a command line is readable by
+// other local users (Linux /proc/<pid>/cmdline), and the browser keeps that URL for its whole life. The page
+// trades the code for the token once (POST /api/claim); the code then stops working, and expires after 60 s anyway.
+let launchCode = null;
+const LAUNCH_CODE_MS = 60 * 1000;
+
+async function claimLaunchCode(req, res) {
+  if (!String(req.headers['content-type'] || '').startsWith('application/json')) return send(res, 415, { ok: false, error: 'content-type must be application/json' });
+  let body;
+  try { body = JSON.parse(await readBody(req)); } catch (e) { return send(res, 400, { ok: false, error: `bad json: ${e.message}` }); }
+  const code = body && body.code;
+  if (!launchCode || typeof code !== 'string' || !safeEqual(code, launchCode)) {
+    return send(res, 403, { ok: false, error: 'launch code already used or expired: open the URL the server printed' });
+  }
+  launchCode = null;
+  return send(res, 200, { ok: true, result: { token: tokens.ui } });
+}
+
 // POB_WEB_OPEN=1 (set by the portable launchers) opens the page in the default browser once the server listens.
 function openBrowser(url) {
   const opts = { detached: true, stdio: 'ignore' };
-  // url is built from constants and a hex token only, so quoting it for cmd.exe is safe.
+  // url is built from constants and a hex launch code only, so quoting it for cmd.exe is safe.
   const child = process.platform === 'win32'
     ? spawn(path.join(process.env.SystemRoot || 'C:\\Windows', 'System32', 'cmd.exe'), ['/d', '/c', 'start', '""', `"${url}"`], { ...opts, windowsVerbatimArguments: true, windowsHide: true }) // verify this: fragment kept on Windows 10/11
     : spawn('xdg-open', [url], opts);
@@ -456,7 +476,11 @@ server.listen(PORT, HOST, () => {
   const url = `http://${HOST}:${PORT}/#t=${tokens.ui}`;
   console.log(`[PoBrowser2] open: ${url}`);
   console.log(`[server] tokens in ${tokenFile}`);
-  if (process.env.POB_WEB_OPEN === '1') openBrowser(url);
+  if (process.env.POB_WEB_OPEN === '1') {
+    launchCode = crypto.randomBytes(32).toString('hex');
+    setTimeout(() => { launchCode = null; }, LAUNCH_CODE_MS).unref();
+    openBrowser(`http://${HOST}:${PORT}/#c=${launchCode}`);
+  }
 });
 
 function shutdown() {

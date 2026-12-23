@@ -8,16 +8,27 @@ import './palette.js';
 import { initLayout } from './layout.js';
 
 // ---------------------------------------------------------------- token
-function readToken() {
-  const m = location.hash.match(/(?:^#|&)t=([0-9a-f]+)/);
-  if (m) {
-    try { sessionStorage.setItem('pobToken', m[1]); } catch { /* storage blocked */ }
-    history.replaceState(null, '', location.pathname); // drop the token from the address bar
-    return m[1];
+// #t=<token> is the URL the server prints; #c=<code> is the single-use launch code the launchers open the
+// browser with (so the token never appears on a command line), traded once for the token.
+async function readToken() {
+  const m = location.hash.match(/(?:^#|&)([tc])=([0-9a-f]+)/);
+  if (m) history.replaceState(null, '', location.pathname); // drop the token or code from the address bar
+  let token = m && m[1] === 't' ? m[2] : null;
+  if (m && m[1] === 'c') {
+    try {
+      const res = await fetch('/api/claim', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ code: m[2] }) });
+      const j = await res.json();
+      if (j.ok) token = j.result.token;
+      else console.warn(j.error);
+    } catch (e) { console.warn(`launch code: ${e.message}`); }
+  }
+  if (token) {
+    try { sessionStorage.setItem('pobToken', token); } catch { /* storage blocked */ }
+    return token;
   }
   try { return sessionStorage.getItem('pobToken'); } catch { return null; }
 }
-const TOKEN = readToken();
+const TOKEN = await readToken();
 
 // ---------------------------------------------------------------- dom helper
 export function h(tag, attrs, ...children) {
