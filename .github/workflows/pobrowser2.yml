@@ -1,0 +1,210 @@
+# PoBrowser2 (web/): checks, portable Linux and Windows archives, smoke tests, and draft releases.
+# Runs on pushes to web-ui and on pobrowser2-v* tags; a tag also creates a draft GitHub release with both
+# archives (published by hand). Pinned versions: web/pkg/versions.env. Actions and images are pinned by SHA.
+# No workflow_dispatch: GitHub only offers that for workflow files on the default branch (dev).
+name: PoBrowser2
+
+on:
+  push:
+    branches: [web-ui]
+    tags: ['pobrowser2-v*']
+
+permissions:
+  contents: read
+
+concurrency:
+  group: pobrowser2-${{ github.ref }}
+  cancel-in-progress: ${{ github.ref_type == 'branch' }}
+
+jobs:
+  native-linux:
+    name: Build luajit + lua-utf8 (Linux, glibc 2.28)
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    container: quay.io/pypa/manylinux_2_28_x86_64@sha256:70ef1f19865cfe172f19bc340a8937d119f29a00822803ae3f1880a6e5ae4de7
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+          sparse-checkout: web/pkg
+      - run: bash web/pkg/build-native-linux.sh native
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: native-linux
+          path: native/
+          retention-days: 3
+
+  native-windows:
+    name: Build luajit.exe (Windows x64, for runtime/lua51.dll)
+    runs-on: windows-2025
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Fetch LuaJIT at the commit of runtime/lua51.dll
+        shell: bash
+        run: |
+          set -euo pipefail
+          . web/pkg/versions.env
+          git init -q "$RUNNER_TEMP/LuaJIT"
+          git -C "$RUNNER_TEMP/LuaJIT" fetch -q --depth 1 https://github.com/LuaJIT/LuaJIT.git "$LUAJIT_COMMIT"
+          git -C "$RUNNER_TEMP/LuaJIT" checkout -q FETCH_HEAD
+          test "$(git -C "$RUNNER_TEMP/LuaJIT" show -s --format=%ct)" = "$LUAJIT_RELVER"
+      - name: Build with MSVC (default mode, so luajit.exe imports lua51.dll)
+        shell: cmd
+        run: |
+          for /f "usebackq tokens=*" %%i in (`"%ProgramFiles(x86)%\Microsoft Visual Studio\Installer\vswhere.exe" -latest -products * -requires Microsoft.VisualStudio.Component.VC.Tools.x86.x64 -property installationPath`) do set "VSDIR=%%i"
+          call "%VSDIR%\VC\Auxiliary\Build\vcvars64.bat" || exit /b 1
+          cd /d "%RUNNER_TEMP%\LuaJIT\src" || exit /b 1
+          call msvcbuild.bat
+          if not exist luajit.exe exit /b 1
+          dumpbin /imports luajit.exe | findstr /i /c:"lua51.dll" || exit /b 1
+      - name: Check luajit.exe against upstream's runtime DLLs
+        shell: bash
+        run: |
+          set -euo pipefail
+          . web/pkg/versions.env
+          cp "$RUNNER_TEMP/LuaJIT/src/luajit.exe" runtime/
+          cd src
+          out=$(../runtime/luajit.exe -e "local u = require('lua-utf8'); require('ffi').load('zlib1'); assert(u.len('\195\169') == 1); io.write(jit.version)")
+          echo "$out"
+          test "$out" = "LuaJIT 2.1.$LUAJIT_RELVER"
+          mkdir -p ../native
+          cp ../runtime/luajit.exe ../native/
+          cp "$RUNNER_TEMP/LuaJIT/COPYRIGHT" ../native/LICENSE-LuaJIT.txt
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: native-windows
+          path: native/
+          retention-days: 3
+
+  lint:
+    name: Syntax checks
+    needs: native-linux
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+          sparse-checkout: web
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: native-linux
+          path: native
+      - run: web/pkg/fetch-node.sh linux node
+      - name: JavaScript (server, client modules, CLI, tests)
+        run: for f in web/server/*.js web/client/*.js web/bin/pob web/test/*.js; do node/node --check "$f"; done
+      - name: Lua (daemon)
+        run: |
+          chmod +x native/luajit
+          for f in web/daemon/*.lua; do echo 'assert(loadfile(arg[1]))' | native/luajit - "$f"; done
+      - name: Shell scripts
+        run: for f in web/pkg/*.sh; do bash -n "$f"; done
+
+  package:
+    name: Package (${{ matrix.os }})
+    needs: [lint, native-linux, native-windows]
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    strategy:
+      matrix:
+        os: [linux, windows]
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: native-${{ matrix.os }}
+          path: native
+      - run: web/pkg/fetch-node.sh "${{ matrix.os }}" node
+      - name: Stage archive
+        run: |
+          set -euo pipefail
+          if [ "$GITHUB_REF_TYPE" = tag ]; then version=${GITHUB_REF_NAME#pobrowser2-v}; else version=git-${GITHUB_SHA::10}; fi
+          [[ "$version" =~ ^[A-Za-z0-9._-]+$ ]] || { echo "bad version: $version" >&2; exit 1; }
+          web/pkg/stage.sh "${{ matrix.os }}" native node dist "$version"
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          # archive: false uploads the file as-is (keeps the tarball's exec bits); the artifact takes the file's name.
+          path: dist/PoBrowser2-*-${{ matrix.os }}-x64.*
+          archive: false
+          retention-days: 7
+
+  smoke-linux:
+    name: Smoke test (bare Debian)
+    needs: package
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    container: debian@sha256:09afc6087a444deec19abd798c3329eb75ced50e45e37455e4fe638ef4bc84db
+    steps:
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          pattern: PoBrowser2-*-linux-x64.tar.gz
+          path: dl
+          merge-multiple: true
+          skip-decompress: true
+      - name: Run the archive through its launcher
+        run: |
+          set -eu
+          mkdir -p /tmp/smoke
+          tar -xzf dl/PoBrowser2-*-linux-x64.tar.gz -C /tmp/smoke
+          pkg=$(echo /tmp/smoke/PoBrowser2-*)
+          "$pkg/bin/node" "$pkg/web/test/smoke.js" "$pkg" --launcher
+
+  smoke-windows:
+    name: Smoke test (Windows, non-ASCII path)
+    needs: package
+    runs-on: windows-2025
+    timeout-minutes: 15
+    steps:
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          pattern: PoBrowser2-*-windows-x64.zip
+          path: dl
+          merge-multiple: true
+          # The archives were uploaded as-is (archive: false); without this the .zip would be extracted.
+          skip-decompress: true
+      - name: Run the archive through its launcher
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $dir = Join-Path $env:RUNNER_TEMP ('smoke-' + [char]0x00E9)
+          $zip = Get-ChildItem dl -Filter 'PoBrowser2-*-windows-x64.zip' | Select-Object -First 1
+          if (-not $zip) { throw 'Windows archive not found in the downloaded artifacts' }
+          7z x $zip.FullName "-o$dir" | Out-Null
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          $pkg = (Get-ChildItem $dir -Directory | Select-Object -First 1).FullName
+          # Only Windows itself on PATH, so nothing from the runner image (node, luajit, DLLs) can stand in.
+          $env:PATH = "$env:SystemRoot\System32;$env:SystemRoot"
+          & "$pkg\bin\node.exe" "$pkg\web\test\smoke.js" $pkg --launcher
+          exit $LASTEXITCODE
+
+  release:
+    name: Draft release
+    if: github.ref_type == 'tag'
+    needs: [smoke-linux, smoke-windows]
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          pattern: PoBrowser2-*
+          path: dist
+          merge-multiple: true
+          skip-decompress: true
+      - name: Create a draft release (publish it by hand)
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ github.ref_name }}
+        run: |
+          set -euo pipefail
+          cd dist
+          sha256sum PoBrowser2-* > SHA256SUMS.txt
+          cat SHA256SUMS.txt
+          gh release create "$TAG" PoBrowser2-* SHA256SUMS.txt --repo "$GITHUB_REPOSITORY" --draft --verify-tag \
+            --title "PoBrowser2 ${TAG#pobrowser2-v}" --notes "Draft created by CI from $GITHUB_SHA. Edit these notes before publishing."

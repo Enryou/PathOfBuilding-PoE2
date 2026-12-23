@@ -49,7 +49,14 @@ unsigned long compressBound(unsigned long sourceLen);
 int compress2(uint8_t *dest, unsigned long *destLen, const uint8_t *source, unsigned long sourceLen, int level);
 int uncompress(uint8_t *dest, unsigned long *destLen, const uint8_t *source, unsigned long sourceLen);
 ]]
-local zlib = ffi.load(ffi.os == "Windows" and "zlib1" or "z")
+-- "z" means the unversioned libz.so, which Debian/Ubuntu only ship in zlib1g-dev; fall back to the runtime soname.
+local zlib
+if ffi.os == "Windows" then
+	zlib = ffi.load("zlib1")
+else
+	local ok, lib = pcall(ffi.load, "z")
+	zlib = ok and lib or ffi.load("libz.so.1")
+end
 function Deflate(data)
 	local len = ffi.new("unsigned long[1]", zlib.compressBound(#data))
 	local buf = ffi.new("uint8_t[?]", len[0])
@@ -230,7 +237,14 @@ function ctx.autosave()
 		if h then
 			h:write(content)
 			h:close()
-			os.rename(tmp, stateDir .. "/" .. file)
+			local dest = stateDir .. "/" .. file
+			-- Windows' rename() refuses to replace an existing file: remove it first (not atomic there).
+			local ok, err = os.rename(tmp, dest)
+			if not ok then
+				os.remove(dest)
+				ok, err = os.rename(tmp, dest)
+			end
+			if not ok then io.stderr:write("autosave failed: ", tostring(err), "\n") end
 		end
 	end
 end
@@ -398,8 +412,14 @@ end
 local restored = false
 if stateDir then
 	local xml = readFile(stateDir .. "/current.xml")
+	local nameFile = stateDir .. "/current.name"
+	if not (xml and #xml > 0) then
+		-- Windows autosave removes current.xml before renaming the new one over it; a crash in between leaves only the .tmp.
+		xml = readFile(stateDir .. "/current.xml.tmp")
+		if readFile(nameFile .. ".tmp") then nameFile = nameFile .. ".tmp" end
+	end
 	if xml and #xml > 0 then
-		local ok, err = pcall(ctx.loadXML, xml, (readFile(stateDir .. "/current.name") or ""):match("%S") and readFile(stateDir .. "/current.name") or "Theorycraft")
+		local ok, err = pcall(ctx.loadXML, xml, (readFile(nameFile) or ""):match("%S") and readFile(nameFile) or "Theorycraft")
 		if ok then restored = true else io.stderr:write("restore failed: ", tostring(err), "\n") newBuild() end
 	end
 end

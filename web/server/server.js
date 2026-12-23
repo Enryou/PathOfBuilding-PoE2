@@ -36,8 +36,11 @@ const tokens = {
   admin: crypto.randomBytes(32).toString('hex'),
 };
 const tokenFile = path.join(STATE_DIR, 'token.json');
-fs.writeFileSync(tokenFile, JSON.stringify({ port: PORT, uiToken: tokens.ui, adminToken: tokens.admin }), { mode: 0o600 });
-fs.chmodSync(tokenFile, 0o600);
+// Written only once this instance owns the port (see server.listen), so a second launch can't replace the tokens of a running one.
+function writeTokenFile() {
+  fs.writeFileSync(tokenFile, JSON.stringify({ port: PORT, uiToken: tokens.ui, adminToken: tokens.admin }), { mode: 0o600 });
+  fs.chmodSync(tokenFile, 0o600);
+}
 
 function safeEqual(a, b) {
   const ab = Buffer.from(String(a || ''));
@@ -107,7 +110,9 @@ function startDaemon() {
   daemonReady = false;
   const luaPath = '../runtime/lua/?.lua;../runtime/lua/?/init.lua;' + (process.env.LUA_PATH || ';');
   const env = { ...process.env, LUA_PATH: luaPath, POB_WEB_STATE: STATE_DIR };
-  const child = spawn(LUAJIT, [path.join(WEB_DIR, 'daemon', 'pobd.lua')], { cwd: SRC_DIR, env, stdio: ['pipe', 'pipe', 'pipe'] });
+  // Relative to cwd: luajit.exe gets its argv in the ANSI code page, so an absolute path with non-ASCII folder names would break on Windows.
+  const script = path.relative(SRC_DIR, path.join(WEB_DIR, 'daemon', 'pobd.lua'));
+  const child = spawn(LUAJIT, [script], { cwd: SRC_DIR, env, stdio: ['pipe', 'pipe', 'pipe'] });
   daemon = child;
   // Writes to a daemon that just died fail with EPIPE; without a listener that would crash the server.
   child.stdin.on('error', (e) => logLine(`daemon stdin: ${e.message}`));
@@ -426,11 +431,33 @@ async function handleRequest(req, res) {
   return send(res, 404, { ok: false, error: 'unknown endpoint' });
 }
 
-server.listen(PORT, HOST, () => {
-  console.log(`[PoBrowser2] open: http://${HOST}:${PORT}/#t=${tokens.ui}`);
-  console.log(`[server] tokens in ${tokenFile}`);
+// POB_WEB_OPEN=1 (set by the portable launchers) opens the page in the default browser once the server listens.
+function openBrowser(url) {
+  const opts = { detached: true, stdio: 'ignore' };
+  // url is built from constants and a hex token only, so quoting it for cmd.exe is safe.
+  const child = process.platform === 'win32'
+    ? spawn(path.join(process.env.SystemRoot || 'C:\\Windows', 'System32', 'cmd.exe'), ['/d', '/c', 'start', '""', `"${url}"`], { ...opts, windowsVerbatimArguments: true, windowsHide: true }) // verify this: fragment kept on Windows 10/11
+    : spawn('xdg-open', [url], opts);
+  child.on('error', (e) => console.error(`[server] could not open a browser (${e.message}); open the URL above by hand`));
+  child.unref();
+}
+
+server.on('error', (e) => {
+  const hint = e.code === 'EADDRINUSE' ? `port ${PORT} is already in use (is PoBrowser2 already running?)`
+    : e.code === 'EACCES' ? `port ${PORT} is reserved by Windows or another program`
+    : e.message;
+  console.error(`[server] cannot listen on ${HOST}:${PORT}: ${hint}. Set POB_WEB_PORT to use another port.`);
+  process.exit(1);
 });
-startDaemon();
+
+server.listen(PORT, HOST, () => {
+  writeTokenFile();
+  startDaemon();
+  const url = `http://${HOST}:${PORT}/#t=${tokens.ui}`;
+  console.log(`[PoBrowser2] open: ${url}`);
+  console.log(`[server] tokens in ${tokenFile}`);
+  if (process.env.POB_WEB_OPEN === '1') openBrowser(url);
+});
 
 function shutdown() {
   if (daemon) daemon.kill();

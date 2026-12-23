@@ -1,0 +1,4 @@
+# Scripts here are sourced or run by bash, also on Windows CI runners whose git checks out text as CRLF.
+*.sh text eol=lf
+*.env text eol=lf
+*.cmd text eol=crlf
