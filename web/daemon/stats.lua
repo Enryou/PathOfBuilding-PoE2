@@ -85,6 +85,273 @@ local function parseValue(s)
 	return tonumber(num)
 end
 
+---------------------------------------------------------------- estimated thorns DPS
+-- PoB has no thorns DPS: it shows the Thorns hit, but not how often thorns fire. This estimate splits it by source:
+--   Retaliation: thorns hit x R, where R = enemy hits on you per second (assumed 1, PoB has no input for it),
+--                in the Items tab's active weapon set
+--   Barbs:       thorns hit x min(your hits/s, Barbs hits per retaliation x R), x2 for Barbs III (when PoB applies
+--                Barbs to the attack); this and on-hit use the thorns hit in the attack's weapon set
+--   On hit:      thorns hit x chance x your hits/s, from item lines "chance to deal your Thorns Damage to Enemies you
+--                Hit with Melee Attacks" (e.g. Prized Pain; PoB leaves that line unsupported)
+-- "Your hits/s" come from one melee attack (attack rate x hit chance x hits per use), offered per stat set (e.g. Rapid
+-- Assault's Normal Strikes / Final Strike / Explosion) and per Sacrificial Flame count for Infernal Step. The client
+-- picks the source and the attack as sub-selections of the Thorns main skill; the default attack (also used for the
+-- change-log value) is the one with the most thorns-on-hit DPS without an assumed hit count.
+-- Recomputed only when PoB rebuilds its output.
+local THORNS_R = 1
+local thornsCache = {}
+
+local function onHitThornsChance()
+	local chance = 0
+	for slotName, slot in pairs(build.itemsTab.slots) do
+		local item = not slotName:match("Swap") and slot.selItemId and build.itemsTab.items[slot.selItemId]
+		if item then
+			for _, ml in ipairs(item.explicitModLines or {}) do
+				if item:CheckModLineVariant(ml) then
+					local line = itemLib.applyRange(ml.line, ml.range or main.defaultItemAffixQuality or 0.5, ml.valueScalar)
+					local n = line:match("(%d+)%% chance to deal your Thorns Damage to Enemies you Hit with Melee Attacks")
+					if n then chance = chance + tonumber(n) / 100 end
+				end
+			end
+		end
+	end
+	return chance
+end
+
+-- Barbs as PoB applies it to this skill (it only supports Strike skills), from the skill's effect list.
+local function barbsOf(skill)
+	for _, eff in ipairs(skill and skill.effectList or {}) do
+		local ge = eff.grantedEffect
+		if ge and ge.id and ge.id:match("^SupportBarbsPlayer") then
+			for _, cs in ipairs(ge.statSets[1].constantStats or {}) do
+				if cs[1] == "deal_thorns_damage_on_hit_for_X_hits_after_thorns_trigger" then return cs[2], 1 end
+				if cs[1] == "deal_thorns_damage_twice_on_hit_for_X_hits_after_thorns_trigger" then return cs[2], 2 end
+			end
+		end
+	end
+end
+
+-- A group can feed thorns-on-hit if one of its enabled skill gems is a melee attack.
+local function isMeleeAttackGroup(group)
+	if group.enabled == false then return false end
+	for _, gem in ipairs(group.gemList) do
+		local gd = gem.enabled ~= false and gem.gemData
+		if gd and gd.tags and gd.tags.attack and gd.tags.melee and not (gd.grantedEffect and gd.grantedEffect.support) then return true end
+	end
+	return false
+end
+
+-- Hits per use where PoB's attack rate counts a whole sequence as one use. Rapid Assault: "a series of six rapid stabs"
+-- (gem text): 5 normal stabs and the final stab; PoB's data has no stab count. -- verify this
+local HITS_PER_USE = { RapidAssaultPlayer = { 5, 1, 1 } }
+-- Stat sets that are part of one use, with hits each, for the burst view. Rapid Assault: 5 normal stabs and the final
+-- stab; its Explosion only happens when a Detonator skill sets off the stuck spearheads (gem text). -- verify this
+local BURST_PARTS = { RapidAssaultPlayer = { s1 = 5, s2 = 1 } }
+-- Infernal Step: strikes per use and their speed grow with Sacrificial Flames (PoB reads the config multiplier).
+-- Highest stack count offered. -- verify this (not in PoB's data)
+local MAX_SACRIFICIAL_FLAMES = 3
+
+-- Output of socket group gi as main skill, in a separate calculator pass (the sidebar's own output is untouched).
+-- Uses the group's first active skill (the skill gem, not e.g. a support-granted skill selected in the dropdown).
+-- opts.weaponSet: calculate in that weapon set; opts.statSet: stat set of that skill (e.g. Rapid Assault's
+-- Final Strike); opts.flames: Sacrificial Flame stacks instead of the configured number.
+local function groupOutput(gi, opts)
+	opts = opts or {}
+	local group = build.skillsTab.socketGroupList[gi]
+	local calcs = build.calcsTab.calcs
+	local oldMain = group.mainActiveSkill
+	local src, id, hadTable, oldSet
+	if opts.statSet then
+		src, id = opts.statSet.src, opts.statSet.id
+		hadTable = src.statSet ~= nil
+		src.statSet = src.statSet or {}
+		oldSet = src.statSet[id]
+		src.statSet[id] = opts.statSet.index
+	end
+	group.mainActiveSkill = 1
+	local ok, env = pcall(function()
+		local e = calcs.initEnv(build, "CALCULATOR", { mainSocketGroup = gi, weaponSet = opts.weaponSet })
+		if opts.flames then
+			e.modDB.mods["Multiplier:SacrificialFlame"] = {} -- this env's list only; the config's mod objects are untouched
+			e.modDB:NewMod("Multiplier:SacrificialFlame", "BASE", opts.flames, "Thorns estimate")
+		end
+		calcs.perform(e, true)
+		return e
+	end)
+	group.mainActiveSkill = oldMain
+	if opts.statSet then
+		if hadTable then src.statSet[id] = oldSet else src.statSet = nil end
+	end
+	if not ok then return nil end
+	return env.player.output, env.player.mainSkill, env.weaponSet
+end
+
+local function thornsEstimate()
+	local mainOutput = build.calcsTab.mainOutput
+	if not mainOutput then return nil end
+	if thornsCache.output == mainOutput then return thornsCache.value end
+	local groups = build.skillsTab.socketGroupList
+	local thornsGi
+	for i, g in ipairs(groups) do
+		if g.source == "Thorns" then thornsGi = i break end
+	end
+	local value
+	if thornsGi then
+		-- The thorns hit depends on the weapon set (set items and passives), so take it in each attack's set.
+		local hitBySet = {}
+		local function thornsHit(set)
+			local key = set or "active"
+			if hitBySet[key] == nil then
+				local out = groupOutput(thornsGi, { weaponSet = set })
+				hitBySet[key] = out and out.AverageHit or 0
+			end
+			return hitBySet[key]
+		end
+		local hit = thornsHit(nil)
+		local chance = onHitThornsChance()
+		local attacks, default = {}, nil
+		local function addVariant(i, g, out, skill, set, key, variant, hitsPerUse)
+			local flags = skill.activeEffect.statSet.skillFlags or {}
+			if not (flags.attack and (out.Speed or 0) > 0) then return end
+			local hits = (out.Speed or 0) * (out.HitChance or 0) / 100 * hitsPerUse
+			local barbsN, barbsMult = barbsOf(skill)
+			local aHit = thornsHit(set)
+			local name = skill.activeEffect.grantedEffect.name
+			local base = g.label and g.label ~= "" and g.label ~= name and (name .. " (" .. g.label .. ")") or name
+			attacks[#attacks + 1] = {
+				id = i .. ":" .. key, group = i, name = name, variant = key, base = base,
+				label = variant and (base .. ": " .. variant) or base,
+				weaponSet = set, hit = aHit, hits = hits, hitsPerUse = hitsPerUse, melee = flags.melee and true or false,
+				skillId = skill.activeEffect.grantedEffect.id, speed = out.Speed or 0, hitChance = (out.HitChance or 0) / 100,
+				strikes = skill.skillData.averageBurstHits,
+				barbsN = barbsN, barbsMult = barbsMult,
+				barbs = barbsN and aHit * barbsMult * math.min(hits, barbsN * THORNS_R) or 0,
+				-- the item lines only trigger on melee hits (e.g. not Rapid Assault's Explosion)
+				onHit = flags.melee and aHit * chance * hits or 0,
+			}
+		end
+		for i, g in ipairs(groups) do
+			if i ~= thornsGi and isMeleeAttackGroup(g) then
+				local out, skill, set = groupOutput(i)
+				local flags = skill and skill.activeEffect and skill.activeEffect.statSet and skill.activeEffect.statSet.skillFlags or {}
+				local types = skill and skill.skillTypes or {}
+				-- Channelled and block skills (e.g. Raise Shield, which only hits via Shield Bash after a block) don't
+				-- hit at their attack rate.
+				local ge = skill and skill.activeEffect and skill.activeEffect.grantedEffect
+				-- The melee flag comes from the stat set selected in PoB (e.g. Rapid Assault's Explosion is not melee), so
+				-- skills with several stat sets are checked per stat set below.
+				local multiSet = ge and #ge.statSets > 1
+				if out and flags.attack and (flags.melee or multiSet) and not flags.minion and (out.Speed or 0) > 0
+					and not types[SkillType.Channel] and not types[SkillType.ActiveBlock] then
+					local perUse = HITS_PER_USE[ge.id]
+					if ge.id == "InfernalStepPlayer" then
+						for n = 0, MAX_SACRIFICIAL_FLAMES do
+							local o, sk = groupOutput(i, { flames = n })
+							if o then
+								local strikes = sk.skillData.averageBurstHits
+								addVariant(i, g, o, sk, set, "f" .. n, n .. (n == 1 and " flame" or " flames") .. (strikes and (", " .. strikes .. " strikes") or ""), 1)
+							end
+						end
+					elseif multiSet then
+						local src = skill.activeEffect.srcInstance
+						for k, ss in ipairs(ge.statSets) do
+							local o, sk = groupOutput(i, { statSet = { src = src, id = ge.id, index = k } })
+							if o then addVariant(i, g, o, sk, set, "s" .. k, ss.label or ("part " .. k), perUse and perUse[k] or 1) end
+						end
+					else
+						addVariant(i, g, out, skill, set, "main", nil, perUse and perUse[1] or 1)
+					end
+				end
+			end
+		end
+		-- Burst: all thorns from one use of a skill, with Barbs primed by a retaliation just before; DPS = that x uses/s.
+		local bursts = {}
+		local function addBurst(a, label, hitsUse, meleeUse, usesPerSec)
+			local barbsHits = a.barbsN and math.min(hitsUse, a.barbsN) or 0
+			local barbs = a.barbsN and a.hit * a.barbsMult * barbsHits or 0
+			local onHit = a.hit * chance * meleeUse
+			bursts[#bursts + 1] = {
+				id = a.group .. ":" .. a.variant, group = a.group, name = a.name, variant = a.variant, label = label,
+				hit = a.hit, weaponSet = a.weaponSet, hitsUse = hitsUse, meleeUse = meleeUse, usesPerSec = usesPerSec,
+				barbsN = a.barbsN, barbsMult = a.barbsMult, barbsHits = barbsHits, barbs = barbs, onHit = onHit,
+				perUse = barbs + onHit, dps = (barbs + onHit) * usesPerSec,
+			}
+		end
+		local byGroup, order = {}, {}
+		for _, a in ipairs(attacks) do
+			if not byGroup[a.group] then byGroup[a.group] = {} order[#order + 1] = a.group end
+			table.insert(byGroup[a.group], a)
+		end
+		for _, gi in ipairs(order) do
+			local list = byGroup[gi]
+			local first = list[1]
+			local parts = BURST_PARTS[first.skillId]
+			if first.variant:match("^f") then
+				-- Infernal Step: PoB's rate is per strike, averaged over the sequence; one use = all its strikes.
+				for _, a in ipairs(list) do
+					local strikes = a.strikes or 1
+					addBurst(a, a.label, strikes * a.hitChance, a.melee and strikes * a.hitChance or 0, a.speed / strikes)
+				end
+			elseif parts then
+				local hitsUse, meleeUse, base = 0, 0, nil
+				for _, a in ipairs(list) do
+					local n = parts[a.variant]
+					if n then
+						base = base or a
+						hitsUse = hitsUse + n * a.hitChance
+						if a.melee then meleeUse = meleeUse + n * a.hitChance end
+					end
+				end
+				if base then
+					local total = 0 for _, n in pairs(parts) do total = total + n end
+					addBurst(base, base.base .. " (" .. total .. " hits, count from gem text)", hitsUse, meleeUse, base.speed)
+				end
+			else
+				-- One hit per use; for skills with several stat sets, the first one.
+				addBurst(first, first.base, first.hitChance, first.melee and first.hitChance or 0, first.speed)
+			end
+		end
+
+		-- Default attack: the one with the most thorns-on-hit DPS (the steady baseline; retaliation and Barbs need the
+		-- enemy to hit you first), leaving out variants whose hit count is only assumed from gem text (HITS_PER_USE).
+		-- Number repeated names.
+		local count, best = {}, 0
+		for i, a in ipairs(attacks) do
+			count[a.label] = (count[a.label] or 0) + 1
+			if a.hitsPerUse == 1 and a.onHit > best then best, default = a.onHit, i end
+		end
+		for _, a in ipairs(attacks) do
+			if count[a.label] > 1 then a.label = a.label .. " (group " .. a.group .. ")" end
+		end
+		local burstCount = {}
+		for _, b in ipairs(bursts) do burstCount[b.label] = (burstCount[b.label] or 0) + 1 end
+		for _, b in ipairs(bursts) do
+			if burstCount[b.label] > 1 then b.label = b.label .. " (group " .. b.group .. ")" end
+		end
+		value = {
+			group = thornsGi, hit = hit, R = THORNS_R, retaliation = hit * THORNS_R, chance = chance,
+			attacks = attacks, default = default or (#attacks > 0 and 1 or nil), bursts = bursts,
+		}
+	end
+	thornsCache.output, thornsCache.value = mainOutput, value
+	return value
+end
+
+ctx.provideState("thorns", thornsEstimate)
+
+-- Also report the baseline, thorns on hit with the default attack, in change deltas.
+table.insert(ctx.trackedOutputs, 1, { key = "EstThornsDPS", label = "Thorns on hit DPS (est.)" })
+local baseSnapshot = ctx.snapshotOutputs
+function ctx.snapshotOutputs()
+	local snap = baseSnapshot()
+	local ok, e = pcall(thornsEstimate)
+	if ok and e then
+		local a = e.default and e.attacks[e.default]
+		snap.EstThornsDPS = a and a.onHit or 0
+	end
+	return snap
+end
+
 ctx.provideState("stats", function()
 	local env = build.calcsTab.mainEnv
 	local emitted = {

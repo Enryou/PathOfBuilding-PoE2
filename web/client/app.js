@@ -416,6 +416,88 @@ accEl('accountImport').addEventListener('click', () => busy('accountImport', asy
 }));
 
 // ---------------------------------------------------------------- sidebar
+// Estimated thorns DPS (daemon state.thorns): sub-selections of the Thorns main skill, kept in localStorage.
+// Thorns on hit is the steady baseline; retaliation and Barbs need the enemy to hit you first.
+const THORNS_SOURCES = [
+  ['onhit', 'Thorns on hit (item lines, baseline)'],
+  ['total', 'Total (all sources)'],
+  ['retaliation', 'Retaliation (enemy hits on you)'],
+  ['barbs', 'Barbs (your hits after a retaliation)'],
+  ['burst', 'Burst (one skill use, Barbs primed)'],
+];
+let thornsView = {};
+try { thornsView = JSON.parse(localStorage.getItem('pob.thornsView')) || {}; } catch { thornsView = {}; }
+function setThornsView(patch) {
+  thornsView = { ...thornsView, ...patch };
+  localStorage.setItem('pob.thornsView', JSON.stringify(thornsView));
+  renderMainSkill(store.state);
+  renderStats(store.state, false); // a view switch: don't replay the last change's flashes
+}
+// The selected thorns source and attack, or null when the main skill is not the Thorns group.
+function thornsSelection(s) {
+  const t = s.thorns;
+  if (!t || !s.mainSkill || s.mainSkill.group !== t.group) return null;
+  const source = THORNS_SOURCES.some(([k]) => k === thornsView.source) ? thornsView.source : 'onhit';
+  // Saved by group index and name: indices shift when groups are added or removed.
+  const attack = t.attacks.find((a) => a.id === thornsView.attack && a.name === thornsView.attackName)
+    || t.attacks.find((a) => a.name === thornsView.attackName && a.variant === thornsView.attackVariant)
+    || t.attacks[(t.default || 1) - 1] || null;
+  const bursts = t.bursts || [];
+  const burst = bursts.find((b) => b.id === thornsView.burst && b.name === thornsView.burstName)
+    || bursts.find((b) => b.name === thornsView.burstName && b.variant === thornsView.burstVariant)
+    || bursts.reduce((best, b) => (!best || b.dps > best.dps ? b : best), null);
+  return { t, source, attack, burst };
+}
+// Burst view: all thorns from one use of a skill (Barbs primed by a retaliation just before), and that x uses/s.
+function burstRows(sel) {
+  const { t, burst: b } = sel;
+  if (!b) return [{ label: '^xE0C070Thorns burst (est.)', value: 'no melee attack', key: 'Est:Burst:none' }];
+  const f = (v) => fmtNum(v);
+  const pct = Math.round(t.chance * 100);
+  const tip = [
+    'Estimate, not a PoB number: every thorns hit one use of the skill can deal, assuming a retaliation primed Barbs just before.',
+    `Skill: ${b.label}, ${b.hitsUse.toFixed(2)} hits per use (× hit chance)${b.meleeUse !== b.hitsUse ? `, ${b.meleeUse.toFixed(2)} of them melee` : ''}`,
+    `Thorns hit${b.weaponSet ? ` (weapon set ${b.weaponSet})` : ''}: ${f(b.hit)}`,
+    b.barbsN
+      ? `Barbs: ${f(b.hit)} × ${b.barbsMult > 1 ? `${b.barbsMult} × ` : ''}min(${b.hitsUse.toFixed(2)} hits, ${b.barbsN}) = ${f(b.barbs)}`
+      : `Barbs: 0 (Barbs does not support ${b.name})`,
+    `Thorns on hit (items, ${pct}%): ${f(b.hit)} × ${pct}% × ${b.meleeUse.toFixed(2)} melee hits = ${f(b.onHit)}`,
+    `Per use: ${f(b.perUse)}; uses per second: ${b.usesPerSec.toFixed(2)}; burst DPS = ${f(b.perUse)} × ${b.usesPerSec.toFixed(2)} = ${f(b.dps)}`,
+  ].join('\n');
+  return [
+    { label: '^xE0C070Thorns burst DPS (est.)', value: fmtNum(b.dps), num: b.dps, key: `Est:BurstDPS:${b.id}`, tip },
+    { label: '^xE0C070Thorns per skill use (est.)', value: fmtNum(b.perUse), num: b.perUse, key: `Est:BurstUse:${b.id}`, tip },
+  ];
+}
+function thornsRow(sel) {
+  const { t, source, attack } = sel;
+  const f = (v) => fmtNum(v);
+  const hits = attack ? attack.hits : 0;
+  const barbs = attack ? attack.barbs : 0;
+  const aHit = attack ? attack.hit : t.hit;
+  const onHit = attack ? attack.onHit : 0;
+  const value = { total: t.retaliation + barbs + onHit, retaliation: t.retaliation, barbs, onhit: onHit }[source];
+  const tip = [
+    `Estimate, not a PoB number. Assumes enemies hit you ${t.R} time per second.`,
+    `Thorns hit (Average Hit of the Thorns skill, active weapon set): ${f(t.hit)}`,
+    `Retaliation: ${f(t.hit)} × ${t.R}/s = ${f(t.retaliation)}`,
+  ];
+  if (attack) {
+    tip.push(`Your hits: ${hits.toFixed(2)}/s from ${attack.label} (attack rate × hit chance${attack.hitsPerUse > 1 ? ` × ${attack.hitsPerUse} hits per use (gem text, not PoB data)` : ', 1 hit per use'})`);
+    if (aHit !== t.hit) tip.push(`Thorns hit in ${attack.label}'s weapon set ${attack.weaponSet}: ${f(aHit)}`);
+    tip.push(attack.barbsN
+      ? `Barbs: ${f(aHit)} × min(${hits.toFixed(2)}, ${attack.barbsN} per retaliation × ${t.R})${attack.barbsMult > 1 ? ` × ${attack.barbsMult}` : ''} = ${f(barbs)}`
+      : `Barbs: 0 (Barbs does not support ${attack.label})`);
+    tip.push(attack.melee
+      ? `Thorns on hit (items, ${Math.round(t.chance * 100)}%): ${f(aHit)} × ${Math.round(t.chance * 100)}% × ${hits.toFixed(2)} = ${f(onHit)}`
+      : `Thorns on hit: 0 (${attack.label} is not a melee hit)`);
+  } else {
+    tip.push('Barbs and thorns on hit: 0 (no melee attack group)');
+  }
+  const label = THORNS_SOURCES.find(([k]) => k === source)[1].replace(/ \(.*\)$/, '');
+  return { label: `^xE0C070Thorns DPS, ${label.toLowerCase()} (est.)`, value: fmtNum(value), num: value, key: `Est:Thorns:${source}:${attack ? attack.id : 0}`, tip: tip.join('\n') };
+}
+
 function renderMainSkill(s) {
   const box = document.getElementById('mainSkill');
   const ms = s.mainSkill;
@@ -434,18 +516,44 @@ function renderMainSkill(s) {
     kids.push(h('select', { title: 'Minion skill', onchange: (e) => act('setMainSkill', { group: ms.group, skill: ms.skill, minionSkill: Number(e.target.value) }) },
       ms.minionSkills.map((p) => h('option', { value: p.index, text: p.label, selected: p.index === ms.minionSkill }))));
   }
+  const sel = thornsSelection(s);
+  if (sel) {
+    kids.push(h('select', { title: 'Thorns damage source (estimate)', onchange: (e) => setThornsView({ source: e.target.value }) },
+      THORNS_SOURCES.map(([k, label]) => h('option', { value: k, text: label, selected: k === sel.source }))));
+    if (sel.source === 'burst' && (sel.t.bursts || []).length) {
+      kids.push(h('select', { title: 'Skill whose single use is counted', onchange: (e) => {
+        const b = sel.t.bursts.find((x) => x.id === e.target.value);
+        setThornsView({ burst: b.id, burstName: b.name, burstVariant: b.variant });
+      } },
+        sel.t.bursts.map((b) => h('option', { value: b.id, text: `One use of: ${b.label}${b.barbsN ? ' (Barbs)' : ''}`, selected: b === sel.burst }))));
+    } else if (sel.t.attacks.length && sel.source !== 'retaliation' && sel.source !== 'burst') {
+      kids.push(h('select', { title: 'Attack whose hits trigger Barbs and thorns on hit', onchange: (e) => {
+        const a = sel.t.attacks.find((x) => x.id === e.target.value);
+        setThornsView({ attack: a.id, attackName: a.name, attackVariant: a.variant });
+      } },
+        sel.t.attacks.map((a) => h('option', { value: a.id, text: `Hits from: ${a.label}${a.barbsN ? ' (Barbs)' : ''}`, selected: a === sel.attack }))));
+    }
+  }
   box.replaceChildren(...kids);
 }
 
-function renderStats(s) {
+let lastThornsLines = []; // the client-built thorns rows have no server previous values; keep the last ones here
+function renderStats(s, flash = true) {
   const prev = new Map();
-  for (const line of store.prevStats || []) if (line.key) prev.set(line.key, line.num);
+  if (flash) {
+    for (const line of store.prevStats || []) if (line.key) prev.set(line.key, line.num);
+    for (const l of lastThornsLines) prev.set(l.key, l.num);
+  }
   const box = document.getElementById('stats');
-  box.replaceChildren(...s.stats.map((line) => {
+  const sel = thornsSelection(s);
+  const tRows = !sel ? [] : sel.source === 'burst' ? burstRows(sel) : [thornsRow(sel)];
+  const lines = tRows.length ? [...tRows, { gap: true }, ...s.stats] : s.stats;
+  lastThornsLines = tRows;
+  box.replaceChildren(...lines.map((line) => {
     if (line.gap) return h('div', { class: 'gap' });
     if (line.warn) return h('div', { class: 'warn', text: stripColors(line.warn) });
     if (line.text !== undefined) return h('div', { class: 'line', style: { justifyContent: line.align === 'CENTER_X' ? 'center' : 'flex-start' } }, colorText(line.text));
-    const el = h('div', { class: 'line', title: line.key || '' },
+    const el = h('div', { class: line.tip ? 'line has-tip' : 'line', title: line.tip || line.key || '' },
       h('span', { class: 'label' }, colorText(line.label)),
       h('span', { class: 'value' }, colorText(line.value)));
     if (line.key && prev.has(line.key) && typeof line.num === 'number' && prev.get(line.key) !== line.num) {
