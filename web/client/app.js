@@ -5,6 +5,7 @@ import { renderSkills } from './skills.js';
 import { renderItems } from './items.js';
 import { renderConfig } from './config.js';
 import './palette.js';
+import { initLayout } from './layout.js';
 
 // ---------------------------------------------------------------- token
 function readToken() {
@@ -525,6 +526,7 @@ async function listen() {
   }
 }
 
+initLayout();
 if (!TOKEN) {
   conn.textContent = 'no token: open the URL the server printed'; conn.className = 'pill bad';
 } else {

@@ -57,8 +57,16 @@
 .impact-more { padding: 0 5px; font-size: 11px; margin-top: 2px; }
 .items-flash { animation: itemsFlash 1.5s ease-out; }
 @keyframes itemsFlash { from { box-shadow: 0 0 0 2px var(--accent); background: var(--panel2); } to { box-shadow: 0 0 0 2px transparent; } }
-@media (max-width: 1000px) {
+/* Also stack when the tabs area itself is narrow (dividers dragged in on a wide window). */
+@container (max-width: 760px) {
   #tab-items { overflow: auto; }
-  .items-layout { grid-template-columns: 1fr; grid-template-rows: none; }
-  .items-left, .items-right { overflow: visible; }
+  .items-layout { flex: none; grid-template-columns: minmax(0, 1fr); grid-template-rows: auto; }
+  .items-left, .items-right { overflow: visible; min-height: auto; }
+}
+@media (max-width: 1000px) {
+  /* Stacked: both halves at full height, the tab scrolls. (With flex: 1 and min-height: 0 the rows shrank to the
+     tab's height and the compare panel was drawn over the item cards.) */
+  #tab-items { overflow: auto; }
+  .items-layout { flex: none; grid-template-columns: minmax(0, 1fr); grid-template-rows: auto; }
+  .items-left, .items-right { overflow: visible; min-height: auto; }
 }

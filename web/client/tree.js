@@ -1048,13 +1048,25 @@ function updateSearch() {
     searchCount.textContent = '';
     return;
   }
+  // Locked nodes (unlockConstraint) stay hidden and unsearchable like in PoB, but say that they matched and what unlocks them.
+  const locked = [];
   for (const n of nodes) {
-    if (n.hidden || !n.clickable) continue;
+    if (!n.clickable) continue;
     const o = overrides[n.id];
     const hay = o ? `${o.dn}\n${(o.sd || []).join('\n')}`.toLowerCase() : n.hay;
-    if (hay.includes(q)) searchMatches.add(n.id);
+    if (!hay.includes(q)) continue;
+    if (n.hidden) {
+      if (n.unlockConstraint) locked.push(n);
+      continue;
+    }
+    searchMatches.add(n.id);
   }
-  searchCount.textContent = `${searchMatches.size} match${searchMatches.size === 1 ? '' : 'es'}`;
+  let text = `${searchMatches.size} match${searchMatches.size === 1 ? '' : 'es'}`;
+  if (locked.length) {
+    const need = (n) => n.unlockConstraint.map((id) => (byId.get(id) || {}).dn || id).join(', ');
+    text += ` · locked: ${locked.slice(0, 3).map((n) => `${n.dn} (needs ${need(n)})`).join('; ')}${locked.length > 3 ? ` +${locked.length - 3} more` : ''}`;
+  }
+  searchCount.textContent = text;
 }
 
 // ---------------------------------------------------------------- node power heat map
