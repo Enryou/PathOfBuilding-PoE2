@@ -13,6 +13,7 @@ const STROKE_UNALLOC = '#6a6670';
 const FILL_OTHER_ASC = '#121216';
 const STROKE_OTHER_ASC = '#303036';
 const SEARCH_COLOR = '#4fc3f7';
+const SEARCH_LIST_MAX = 200; // rows in the results list; every match is still highlighted on the tree
 const PATH_COLOR = '#f2f2f2';
 const REFUND_COLOR = '#e06464';
 const ADD_PULSE = '#5fbf6a';
@@ -36,7 +37,7 @@ const FX_MIN_SCALE = 0.03; // mastery art is skipped below this zoom (< ~23 CSS 
 const SMALL_PX = 384; // draw an image's small "-s" copy when it is at most this many device pixels wide
 const HALF_GRAY = 'rgba(0,0,0,0.5)'; // PoB's halfGray (^x808080) on opaque icons = 50% black on top
 
-let canvas, g, wrap, tip, searchInput, searchCount;
+let canvas, g, wrap, tip, searchInput, searchCount, searchList;
 let W = 0, H = 0, dpr = 1;
 let data = null; // prepared treeData
 let loadingVersion = null;
@@ -65,6 +66,12 @@ let pathEdges = [];
 let pathRefund = false;
 
 let searchMatches = new Set();
+let searchLocked = []; // matching nodes that are hidden behind an unlockConstraint
+let searchListKey = ''; // what the results list shows now, to skip rebuilding the same rows
+let searchOpen = false; // results list shown (the highlights stay when it is closed)
+let tipAnchor = null; // results row the hover came from, or null for a hover on the tree
+let tipQuiet = false; // highlight the hovered node and its path without the tooltip
+let pinned = null; // last clicked search result: its path shows whenever nothing else is hovered
 const pulses = new Map(); // id -> { color, until }
 
 let attrChoice = 1;
@@ -98,11 +105,21 @@ export function initTree() {
   tip = document.getElementById('treeTip');
   searchInput = document.getElementById('treeSearch');
   searchCount = document.getElementById('treeSearchCount');
+  searchList = document.getElementById('treeSearchList');
   g = canvas.getContext('2d');
 
   addToolbarControls();
   document.getElementById('treeFit').addEventListener('click', () => { if (data) { fitBounds(data.bounds, 200); requestDraw(); } });
-  searchInput.addEventListener('input', () => { updateSearch(); requestDraw(); });
+  searchInput.addEventListener('input', () => { unpin(); searchOpen = true; searchList.scrollTop = 0; updateSearch(); requestDraw(); });
+  for (const ev of ['focus', 'click']) searchInput.addEventListener(ev, () => { if (!searchOpen) { searchOpen = true; renderSearchList(); } });
+  document.addEventListener('pointerdown', (e) => {
+    if (searchOpen && !searchList.contains(e.target) && e.target !== searchInput) closeList();
+  });
+  const closeList = () => { searchOpen = false; renderSearchList(); };
+  searchList.parentElement.addEventListener('focusout', (e) => {
+    if (searchOpen && e.relatedTarget && !searchList.parentElement.contains(e.relatedTarget)) closeList();
+  });
+  searchList.addEventListener('keydown', (e) => { if (e.key === 'Escape') { searchInput.focus(); closeList(); } });
 
   canvas.addEventListener('pointerdown', onPointerDown);
   canvas.addEventListener('pointermove', onPointerMove);
@@ -159,6 +176,7 @@ function resize() {
   if (!W || !H) return; // tab hidden
   canvas.width = Math.round(W * dpr);
   canvas.height = Math.round(H * dpr);
+  sizeSearchList();
   maybeInitialFit();
   draw();
   kickPower(); // resumes the power chain when the tab is shown again
@@ -188,6 +206,7 @@ export function renderTree(state) {
   tree = t;
   rev = state.rev;
   boot = nextBoot;
+  const pinChanged = pinned && allocSet.has(pinned.id) !== next.has(pinned.id);
   allocSet = next;
   modeOf = new Map(Object.entries(t.allocMode || {}).map(([id, m]) => [Number(id), m]));
   overrides = t.overrides || {};
@@ -196,6 +215,7 @@ export function renderTree(state) {
     updateLocks();
     updateSearch();
     maybeInitialFit();
+    if (pinChanged || (pinned && pinned.hidden)) unpin();
     if (hover && (hover.hidden || !byId.has(hover.id))) setHover(null);
     else if (hover) invalidateHoverPreview();
   }
@@ -228,6 +248,7 @@ async function loadData(version) {
 }
 
 function prepare(d) {
+  unpin();
   nodes = d.nodes;
   byId = new Map();
   grid = new Map();
@@ -643,8 +664,7 @@ function draw() {
 
   // Overlays: search matches, hover path, hovered node, change pulses.
   if (searchMatches.size) {
-    const list = visible.filter((n) => searchMatches.has(n.id));
-    ringNodes(list, SEARCH_COLOR, 4 * px, 2.5 * px);
+    drawSearchMatches(visible.filter((n) => searchMatches.has(n.id)), px);
   }
   // Top-N ring and focus pulse sizes chosen without rendering. -- verify this
   if (powerOn && power.top.size) ringNodes(visible.filter((n) => power.top.has(n.id) && !allocSet.has(n.id)), TOP_COLOR, 5 * px, 2.5 * px);
@@ -755,6 +775,27 @@ function ringNodes(list, color, gap, width) {
   g.stroke();
 }
 
+// Search matches: a tinted disc and ring around each node, or a solid dot when the node itself is only a few pixels wide.
+function drawSearchMatches(list, px) {
+  for (const n of list) {
+    const r = artMode ? n.ar : n.r;
+    const dot = r < 5 * px;
+    g.beginPath();
+    g.arc(n.x, n.y, dot ? 5 * px : r + 4 * px, 0, Math.PI * 2);
+    g.globalAlpha = dot ? 1 : 0.3;
+    g.fillStyle = SEARCH_COLOR;
+    g.fill();
+    g.globalAlpha = 1;
+    g.lineWidth = (dot ? 1.5 : 6) * px; // dark edge, so neighbouring matches and bright node art stay apart
+    g.strokeStyle = '#08080a';
+    g.stroke();
+    if (dot) continue;
+    g.lineWidth = 3 * px;
+    g.strokeStyle = SEARCH_COLOR;
+    g.stroke();
+  }
+}
+
 function drawLabels(visible) {
   const showKeystones = view.scale >= 0.07;
   const showNotables = view.scale >= 0.16;
@@ -848,6 +889,7 @@ function onPointerUp(ev) {
   if (!wasDrag) {
     const n = nodeAt(sx, sy);
     if (n) clickNode(n);
+    else unpin();
   } else {
     setHover(nodeAt(sx, sy));
   }
@@ -892,10 +934,14 @@ function clickNode(n) {
 }
 
 // ---------------------------------------------------------------- hover, tooltip, preview
-function setHover(n) {
-  if (n === hover) return;
+function setHover(n, anchor = null, quiet = false) {
+  if (!n && pinned) { n = pinned; quiet = true; }
+  const same = n === hover, tipChanged = anchor !== tipAnchor || quiet !== tipQuiet;
+  tipAnchor = anchor;
+  tipQuiet = quiet;
+  canvas.style.cursor = n && !quiet ? 'pointer' : '';
+  if (same) { if (tipChanged) showTip(); return; }
   hover = n;
-  canvas.style.cursor = n ? 'pointer' : '';
   clearTimeout(previewTimer);
   preview = null;
   setPathHighlight(null);
@@ -907,6 +953,13 @@ function setHover(n) {
   showTip();
   requestPreview();
   requestDraw();
+}
+
+function unpin() {
+  if (!pinned) return;
+  const shown = hover === pinned && tipQuiet;
+  pinned = null;
+  if (shown) setHover(null);
 }
 
 function previewKey(n) { return `${stateKey()}:${n.id}:${n.isAttribute || !allocSet.has(n.id) ? attrChoice : 0}`; }
@@ -922,7 +975,7 @@ function invalidateHoverPreview() {
 function requestPreview() {
   clearTimeout(previewTimer);
   const n = hover;
-  if (!n || pointer.dragging) return;
+  if (!n || (pointer.dragging && !tipQuiet)) return;
   const key = previewKey(n);
   const cache = previewCache;
   const cached = cache.get(key);
@@ -971,6 +1024,7 @@ function setPathHighlight(res) {
 function showTip() {
   const n = hover;
   if (!n) return;
+  if (tipQuiet) { tip.hidden = true; return; }
   const { dn, sd } = nodeText(n);
   const alloc = allocSet.has(n.id);
   const mode = modeOf.get(n.id);
@@ -997,7 +1051,7 @@ function showTip() {
   } else {
     kids.push(h('div', { class: 'muted delta', text: '…' }));
   }
-  const hint = alloc ? 'Click to refund' : `Click to allocate${weaponSet ? ` in weapon set ${weaponSet}` : ''}`;
+  const hint = tipAnchor ? 'Click to center the tree on this node' : alloc ? 'Click to refund' : `Click to allocate${weaponSet ? ` in weapon set ${weaponSet}` : ''}`;
   kids.push(h('div', { class: 'tree-hint muted', text: hint }));
   tip.replaceChildren(...kids);
   tip.hidden = false;
@@ -1032,7 +1086,18 @@ function deltaBlock(title, rows) {
 
 function placeTip() {
   if (tip.hidden) return;
+  // From the results list: beside it, level with the row, and clear of the middle (where a clicked result ends up) if there is room.
+  const box = tipAnchor && wrap.getBoundingClientRect();
+  const beside = tipAnchor ? searchList.getBoundingClientRect().right - box.left + 6 : 0;
+  tip.style.maxWidth = tipAnchor ? `${Math.min(360, W - beside - 4)}px` : '';
+  if (tipAnchor) tip.style.left = '0px'; // measured at its full width, not squeezed by the old position
   const tw = tip.offsetWidth, th = tip.offsetHeight;
+  if (tipAnchor) {
+    const left = beside + tw > W / 2 - 30 ? Math.max(beside, W / 2 + 30) : beside;
+    tip.style.left = `${Math.max(beside, Math.min(left, W - tw - 4))}px`;
+    tip.style.top = `${Math.max(4, Math.min(tipAnchor.getBoundingClientRect().top - box.top, H - th - 4))}px`;
+    return;
+  }
   let x = pointer.x + 18, y = pointer.y + 18;
   if (x + tw > W - 4) x = Math.max(4, pointer.x - tw - 18);
   if (y + th > H - 4) y = Math.max(4, H - th - 4);
@@ -1044,29 +1109,69 @@ function placeTip() {
 function updateSearch() {
   const q = searchInput.value.trim().toLowerCase();
   searchMatches = new Set();
-  if (q.length < 2 || !data) {
-    searchCount.textContent = '';
-    return;
-  }
-  // Locked nodes (unlockConstraint) stay hidden and unsearchable like in PoB, but say that they matched and what unlocks them.
-  const locked = [];
-  for (const n of nodes) {
-    if (!n.clickable) continue;
-    const o = overrides[n.id];
-    const hay = o ? `${o.dn}\n${(o.sd || []).join('\n')}`.toLowerCase() : n.hay;
-    if (!hay.includes(q)) continue;
-    if (n.hidden) {
-      if (n.unlockConstraint) locked.push(n);
-      continue;
+  searchLocked = [];
+  if (q.length >= 2 && data) {
+    for (const n of nodes) {
+      if (!n.clickable) continue;
+      const o = overrides[n.id];
+      const hay = o ? `${o.dn}\n${(o.sd || []).join('\n')}`.toLowerCase() : n.hay;
+      if (!hay.includes(q)) continue;
+      // Locked nodes (unlockConstraint) stay hidden and unsearchable like in PoB; the list says what unlocks them.
+      if (!n.hidden) searchMatches.add(n.id);
+      else if (n.unlockConstraint) searchLocked.push(n);
     }
-    searchMatches.add(n.id);
-  }
-  let text = `${searchMatches.size} match${searchMatches.size === 1 ? '' : 'es'}`;
-  if (locked.length) {
+    searchCount.textContent = `${searchMatches.size} match${searchMatches.size === 1 ? '' : 'es'}`;
+  } else searchCount.textContent = '';
+  renderSearchList();
+}
+
+// Results order: name matches before stat matches, other ascendancies last, then by node type and name.
+function sortedMatches() {
+  const q = searchInput.value.trim().toLowerCase();
+  const types = ['Keystone', 'Notable', 'Socket', 'Normal'];
+  const curAsc = tree ? tree.ascendancyName : null;
+  return [...searchMatches].map((id) => {
+    const n = byId.get(id), { dn } = nodeText(n);
+    return { n, dn, key: [n.asc && n.asc !== curAsc ? 1 : 0, dn.toLowerCase().includes(q) ? 0 : 1, types.indexOf(n.type)] };
+  }).sort((a, b) => a.key[0] - b.key[0] || a.key[1] - b.key[1] || a.key[2] - b.key[2] || a.dn.localeCompare(b.dn));
+}
+
+function renderSearchList() {
+  const show = searchOpen && searchCount.textContent !== '';
+  const rows = show ? sortedMatches() : [];
+  const key = JSON.stringify([show, data && data.version, searchLocked.map((n) => n.id), rows.map(({ n, dn }) => [n.id, dn, allocSet.has(n.id)])]);
+  if (key === searchListKey) return;
+  searchListKey = key;
+  if (tipAnchor) setHover(null); // its row is about to go
+  searchList.hidden = !show;
+  if (!show) return;
+  const scroll = searchList.scrollTop;
+  const kids = rows.slice(0, SEARCH_LIST_MAX).map(({ n, dn }) => {
+    const meta = [n.type === 'Normal' ? '' : n.type, n.asc, allocSet.has(n.id) ? 'allocated' : ''].filter(Boolean).join(' · ');
+    const name = h('span', { class: 'name', text: dn });
+    const row = h('button', { type: 'button', class: allocSet.has(n.id) ? 'alloc' : '', onclick: () => { pinned = n; if (hover !== n) setHover(null); focusNode(n.id, ART_MIN_SCALE); } },
+      name, h('span', { class: 'muted', text: meta }));
+    row.addEventListener('mouseenter', () => setHover(n, row, true)); // path only; the tooltip is for the name
+    row.addEventListener('mouseleave', () => setHover(null));
+    name.addEventListener('mouseenter', () => setHover(n, row));
+    name.addEventListener('mouseleave', () => setHover(n, row, true));
+    return row;
+  });
+  if (rows.length > SEARCH_LIST_MAX) kids.push(h('div', { class: 'muted', text: `+${rows.length - SEARCH_LIST_MAX} more, highlighted on the tree` }));
+  if (!rows.length) kids.push(h('div', { class: 'muted', text: 'No matches' }));
+  if (searchLocked.length) {
     const need = (n) => n.unlockConstraint.map((id) => (byId.get(id) || {}).dn || id).join(', ');
-    text += ` · locked: ${locked.slice(0, 3).map((n) => `${n.dn} (needs ${need(n)})`).join('; ')}${locked.length > 3 ? ` +${locked.length - 3} more` : ''}`;
+    kids.push(h('div', { class: 'muted', text: `Locked: ${searchLocked.slice(0, 3).map((n) => `${n.dn} (needs ${need(n)})`).join('; ')}${searchLocked.length > 3 ? ` +${searchLocked.length - 3} more` : ''}` }));
   }
-  searchCount.textContent = text;
+  searchList.replaceChildren(...kids);
+  sizeSearchList();
+  searchList.scrollTop = scroll;
+}
+
+// The list hangs over the canvas and ends at its bottom edge.
+function sizeSearchList() {
+  if (searchList.hidden) return;
+  searchList.style.maxHeight = `${Math.max(80, wrap.getBoundingClientRect().bottom - searchList.getBoundingClientRect().top - 8)}px`;
 }
 
 // ---------------------------------------------------------------- node power heat map
@@ -1182,16 +1287,17 @@ function onFocused(e) {
   focusNode(id);
 }
 
-function focusNode(id) {
+function focusNode(id, scale = Math.min(Math.max(view.scale, 0.15), 0.6)) { // default zoom range picked by eye -- verify this
   const n = byId.get(id);
   if (!n || n.hidden) return;
   // The tab may have just been shown and the ResizeObserver not have run yet.
   if (!W || !H) resize();
   view.x = n.x;
   view.y = n.y;
-  view.scale = clampScale(Math.min(Math.max(view.scale, 0.15), 0.6)); // zoom range picked by eye -- verify this
+  view.scale = clampScale(scale);
   view.fitted = true; // don't let a pending initial fit move the view away
   focusPulse = { id, until: performance.now() + FOCUS_MS };
-  if (hover) placeTip();
+  if (pinned && pinned !== n) unpin();
+  if (!tipAnchor) setHover(null); // the node under the pointer has moved away
   requestDraw();
 }

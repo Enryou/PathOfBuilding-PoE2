@@ -3,6 +3,14 @@
 #treeToolbar .tree-seg > .muted { margin-right: 3px; font-size: 12px; }
 #treeToolbar .tree-seg button { padding: 2px 7px; font-size: 12px; }
 #treeSearch { width: 200px; }
+#treeSearchBox { position: relative; }
+/* At most half the panel wide (cqw: #center), so a centered node is never under the list. */
+#treeSearchList { position: absolute; top: calc(100% + 4px); left: 0; z-index: 6; width: min(340px, calc(50cqw - 40px)); overflow-y: auto; background: var(--panel); border: 1px solid var(--accent); border-radius: 4px; padding: 3px; }
+#treeSearchList button { display: flex; justify-content: space-between; gap: 8px; width: 100%; padding: 3px 6px; background: none; border: 0; text-align: left; }
+#treeSearchList button:hover, #treeSearchList button:focus-visible { background: var(--panel2); box-shadow: inset 2px 0 0 var(--accent); outline: none; }
+#treeSearchList button.alloc .name { color: var(--accent); }
+#treeSearchList .muted { font-size: 11px; }
+#treeSearchList div { padding: 4px 6px; }
 #treeTip { min-width: 200px; }
 #treeTip .tree-meta { font-size: 11px; margin-bottom: 4px; }
 #treeTip .tree-rows { margin: 2px 0 0; padding: 0; list-style: none; }
