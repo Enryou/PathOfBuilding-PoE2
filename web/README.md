@@ -9,7 +9,7 @@ Claude (web/bin/pob)  ───────────────────�
 
 Every change, whether from you in the browser or from Claude via the CLI, is recalculated by PoB, logged with its stat deltas, undoable, and pushed live to every open page.
 
-Also: Ctrl+K search across nodes, gems, items, uniques, config and stats; a node power heatmap on the tree; "if removed" impact for every item, gem and skill group; import from a PoB code, XML, or a pobb.in / poe.ninja link.
+Also: Ctrl+K search across nodes, gems, items, uniques, config and stats; a node power heatmap on the tree; "if removed" impact for every item, gem and skill group; import from a PoB code, XML, a build file (PoB `.xml`, or the game's `.build`), or a pobb.in / poe.ninja link.
 
 ## Run
 
@@ -87,6 +87,7 @@ web/bin/pob importCode '{"code": "https://pobb.in/<id>"}'
 - `eval` (arbitrary Lua) needs the admin token, which never reaches the page.
 - Untrusted text from builds (item names, mods) is only inserted with `textContent`; a strict CSP blocks inline scripts.
 - Imported build codes are size-capped before and after decompression.
+- `.build` files go through PoB's own importer: passive tree, skills and notes. The format has no character level, and items only as text hints, so those are not imported; gem levels are PoB's defaults. Files are size-capped, and the resulting build must pass the same XML checks as a build code.
 - Game art under `/art/` is static and served without the token (images can't send headers): `/art/tree/<version>/<file>` from `web/.cache/art/` and `/art/pob/<file>.png` from `src/Assets/`. Paths must match a strict allowlist (`<digits>_<digits>` version; file names of letters, digits, `_ - .` only, no `..`, `%`, `\` or extra `/`), and the resolved file and its realpath must stay inside that directory (`server/artpath.js`).
 - Link import makes the server's only outbound requests: GETs to `pobb.in` and `poe.ninja`, built from constants plus a strictly validated id (no client-controlled URL, no redirects followed, 10 s timeout, 2 MB cap, no cookies).
 

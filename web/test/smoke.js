@@ -132,6 +132,23 @@ async function run() {
   r = await api(tok.adminToken, 'importCode', { code, name: 'smoke' });
   check(r.json && r.json.ok, `importCode round trip ok (zlib inflate) ${r.json && r.json.ok ? '' : errOf(r)}`);
   check(await level(tok) === 90, 'level 90 survived export/import');
+  r = await api(tok.adminToken, 'exportBuildPlanner', { loadout: '*' });
+  check(r.json && r.json.ok, `exportBuildPlanner ok ${r.json && r.json.ok ? '' : errOf(r)}`);
+  r = await api(tok.adminToken, 'importBuildPlanner', { json: r.json.result.files[0].json });
+  check(r.json && r.json.ok, `importBuildPlanner ok (.build round trip) ${r.json && r.json.ok ? '' : errOf(r)}`);
+  // Attribute choices written in words ("Allocate Dexterity") used to be read as Strength.
+  r = await api(tok.adminToken, 'eval', { mutates: true, code: `local best
+    for _, n in pairs(build.spec.nodes) do if n.isAttribute and n.path and not n.alloc and (not best or n.pathDist < best.pathDist) then best = n end end
+    build.spec:AllocNode(best) return best.stringId` });
+  check(r.json && r.json.ok && r.json.result, `attribute node allocated ${r.json && r.json.ok ? '' : errOf(r)}`);
+  const attrId = r.json.result;
+  r = await api(tok.adminToken, 'exportBuildPlanner', { loadout: '*' });
+  const plan = JSON.parse(r.json.result.files[0].json);
+  plan.passives = plan.passives.map((p) => ((p.id || p) === attrId ? { id: attrId, additional_text: 'Allocate Dexterity' } : p));
+  r = await api(tok.adminToken, 'importBuildPlanner', { json: JSON.stringify(plan) });
+  check(r.json && r.json.ok, `.build with an attribute choice in words imports ${r.json && r.json.ok ? '' : errOf(r)}`);
+  r = await api(tok.adminToken, 'eval', { code: `for _, n in pairs(build.spec.allocNodes) do if n.stringId == "${attrId}" then return n.dn end end` });
+  check(r.json && r.json.result === 'Dexterity', `attribute choice kept (${r.json && r.json.result})`);
   r = await api(tok.uiToken, 'search', { q: 'life' });
   check(r.json && r.json.ok, 'search ok (lua-utf8)');
 

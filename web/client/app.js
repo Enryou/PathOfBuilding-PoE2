@@ -237,8 +237,10 @@ document.addEventListener('keydown', (e) => {
 const dlg = document.getElementById('ioDialog');
 document.getElementById('importBtn').addEventListener('click', () => {
   dlg.dataset.mode = 'import';
-  document.getElementById('ioTitle').textContent = 'Import build (PoB code, XML, or a pobb.in / poe.ninja link)';
+  document.getElementById('ioTitle').textContent = 'Import build (PoB code, XML, .build file, or a pobb.in / poe.ninja link)';
   document.getElementById('ioText').value = '';
+  document.getElementById('ioFile').value = '';
+  document.getElementById('ioFileBox').hidden = false;
   document.getElementById('ioError').textContent = '';
   document.getElementById('ioOk').hidden = false;
   document.getElementById('plannerBox').hidden = true;
@@ -255,6 +257,7 @@ document.getElementById('exportBtn').addEventListener('click', async () => {
   document.getElementById('ioText').value = r.code;
   document.getElementById('ioError').textContent = '';
   document.getElementById('ioOk').hidden = true;
+  document.getElementById('ioFileBox').hidden = true;
   document.getElementById('accountBox').hidden = true;
   await fillPlannerLoadouts();
   dlg.showModal();
@@ -312,14 +315,38 @@ document.getElementById('plannerAuthor').addEventListener('keydown', (e) => {
 document.getElementById('ioOk').addEventListener('click', async (e) => {
   if (dlg.dataset.mode !== 'import') return;
   e.preventDefault();
-  let text = document.getElementById('ioText').value.trim();
+  await importText(document.getElementById('ioText').value);
+});
+
+// Import pasted or file text: JSON is an in-game build planner file, anything else a PoB code, XML or link.
+async function importText(text, name) {
+  text = text.replace(/^\uFEFF/, '').trim();
   if (/^(pobb\.in|poe\.ninja)\//i.test(text)) text = `https://${text}`; // pasted without the scheme
+  const error = document.getElementById('ioError');
+  error.textContent = '';
   try {
-    await api('importCode', { code: text });
+    if (text.startsWith('{')) {
+      const r = await api('importBuildPlanner', { json: text, name });
+      toast(`Imported ${r.buildName}: passive tree and skills. .build files hold no items or character level. ${r.messages.join(' ')}`, r.messages.length > 0);
+    } else {
+      await api('importCode', { code: text, name });
+    }
     dlg.close();
   } catch (err) {
-    document.getElementById('ioError').textContent = err.message;
+    error.textContent = err.message;
   }
+}
+document.getElementById('ioFile').addEventListener('change', async (e) => {
+  const file = e.target.files[0];
+  if (!file) return;
+  if (file.size > 2 * 1024 * 1024) {
+    document.getElementById('ioError').textContent = 'The file is too large for a build (max 2 MB).';
+  } else {
+    // The daemon caps names at 100 bytes.
+    const name = file.name.replace(/\.(build|xml|txt)$/i, '');
+    await importText(await file.text(), new TextEncoder().encode(name).length <= 100 ? name : undefined);
+  }
+  e.target.value = ''; // so the same file can be picked again
 });
 
 // Character import from a Path of Exile account: the server signs in the way PoB does (OAuth with PoB's

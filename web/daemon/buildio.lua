@@ -1,5 +1,6 @@
 -- Build import/export (PoB build codes and raw XML) and starting a new build.
 local ctx = ...
+local dkjson = require("dkjson")
 
 local MAX_INPUT = 2 * 1024 * 1024
 local MAX_XML = 8 * 1024 * 1024
@@ -314,3 +315,81 @@ ctx.register("exportBuildPlanner", function(args)
 	end
 	return { files = files }
 end)
+
+-- Import an in-game build planner file through PoB's own importer (BuildExportPoE2.ImportTree/ImportSkills), as a new
+-- build. args.json is the file's text (never a path); args.name is used when the file has no name.
+-- The format has no character level, and items only as text hints, which PoB's importer ignores.
+local MAX_PLANNER_FILE = 512 * 1024 -- real files are ~16 KB
+local MAX_PLANNER_SKILLS = 200 -- each one becomes a socket group that gets calculated
+
+local function checkPlanner(t)
+	if type(t) ~= "table" or (type(t.passives) ~= "table" and type(t.skills) ~= "table") then
+		error("not an in-game build planner file (.build): no passives or skills inside", 0)
+	end
+	for _, p in ipairs(type(t.passives) == "table" and t.passives or {}) do
+		local set = type(p) == "table" and p.weapon_set ~= nil and (tonumber(p.weapon_set) or -1) or 0
+		if set ~= 0 and set ~= 1 and set ~= 2 then error("not a valid .build file: weapon_set must be 0, 1 or 2", 0) end
+	end
+	if type(t.skills) == "table" and #t.skills > MAX_PLANNER_SKILLS then
+		error("the .build file has too many skills (max " .. MAX_PLANNER_SKILLS .. ")", 0)
+	end
+end
+
+local function plannerName(v)
+	v = type(v) == "string" and ctx.trim(v) or ""
+	return v ~= "" and #v <= 100 and not v:find("%c") and v or nil
+end
+
+-- PoB's ImportTree reads an attribute choice written in words ("Allocate Dexterity") as lower case, which never matches
+-- the option name "Dexterity", so those nodes all become Strength (BuildExportPoE2.lua recommendedAttribute). Its colour
+-- form (<rgb(...)>) works. Set the choices written in words here, and drop the hint PoB then left behind as a note.
+local function applyAttributeChoices(spec, passives)
+	for _, p in ipairs(type(passives) == "table" and passives or {}) do
+		local text = type(p) == "table" and type(p.additional_text) == "string" and p.additional_text or ""
+		local lower = text:lower()
+		local word = not lower:find("<rgb(", 1, true) and (lower:match("strength") or lower:match("dexterity") or lower:match("intelligence"))
+		local id = word and spec.tree.nodeIdByStringId[p.id]
+		if id and spec.allocNodes[id] then
+			local name = word:gsub("^%l", string.upper)
+			local index = spec:GetAttributeIndexForNodeId(id, name)
+			if index > 0 then
+				spec:SwitchAttributeNode(id, index)
+				spec:ReplaceNode(spec.nodes[id], spec.hashOverrides[id])
+				if text == "Allocate " .. name then spec.nodeNotes[id] = nil end
+			end
+		end
+	end
+end
+
+ctx.register("importBuildPlanner", function(args)
+	if type(args.json) ~= "string" then error("json must be a string (the text of a .build file)", 0) end
+	if #args.json > MAX_PLANNER_FILE then error("the .build file is too large (max 512 KB)", 0) end
+	local ok, t = pcall(dkjson.decode, args.json)
+	checkPlanner(ok and t or nil)
+	local name = plannerName(t.name) or plannerName(args.name) or "Imported build"
+
+	-- Classes that share a start node can't be told apart, so PoB prefers the class of the open build.
+	local classId = build.spec.curClassId
+	loadBuildFromXML(nil, name)
+	local spec, skillsTab = build.spec, build.skillsTab
+	spec:SelectClass(classId)
+	local unknownNodes, disconnected, foundAscendancy = planner().ImportTree(spec, t)
+	applyAttributeChoices(spec, t.passives)
+	local unknownGems = planner().ImportSkills(skillsTab, skillsTab.skillSets[skillsTab.activeSkillSetId], t)
+	ctx.recalc()
+	-- Autosave, undo and restart load this XML without decodeInput's checks, so the file's texts must pass them here.
+	local xml = ctx.saveXML()
+	ctx.checkLines(xml, "the .build file")
+	checkXML(xml)
+
+	-- Same warnings as PoB (ImportTab:ImportBuildPlannerTree/Skills).
+	local messages = {}
+	if not foundAscendancy then
+		messages[#messages + 1] = string.format("%s, so the class was guessed from the tree as %s.",
+			t.ascendancy and "The ascendancy is unknown" or "The file has no ascendancy", spec.curClassName)
+	end
+	if #unknownNodes > 0 then messages[#messages + 1] = #unknownNodes .. " unknown passive(s) were skipped." end
+	if disconnected > 0 then messages[#messages + 1] = disconnected .. " passive(s) not connected to the class start were skipped." end
+	if #unknownGems > 0 then messages[#messages + 1] = #unknownGems .. " unknown gem(s) were skipped." end
+	return { buildName = name, messages = messages }, string.format("Imported .build file '%s' (%s)", name, describe())
+end, { mutates = true })
