@@ -149,6 +149,17 @@ async function run() {
   check(r.json && r.json.ok, `.build with an attribute choice in words imports ${r.json && r.json.ok ? '' : errOf(r)}`);
   r = await api(tok.adminToken, 'eval', { code: `for _, n in pairs(build.spec.allocNodes) do if n.stringId == "${attrId}" then return n.dn end end` });
   check(r.json && r.json.result === 'Dexterity', `attribute choice kept (${r.json && r.json.result})`);
+  // Loadouts: copy one, switch back, and refuse an unknown name.
+  r = await api(tok.adminToken, 'eval', { mutates: true, code: 'build:SyncLoadouts() local n = build.treeTab.specList[build.treeTab.activeSpec].title or "Default" build:CopyLoadout(n, "Second") return n' });
+  check(r.json && r.json.ok, `loadout copied ${r.json && r.json.ok ? '' : errOf(r)}`);
+  const firstLoadout = r.json.result;
+  r = await api(tok.uiToken, 'state');
+  check(r.json.result.loadouts && r.json.result.loadouts.active === 'Second' && r.json.result.loadouts.names.length === 2, `state lists 2 loadouts ${JSON.stringify(r.json.result.loadouts)}`);
+  r = await api(tok.uiToken, 'setLoadout', { name: firstLoadout });
+  check(r.json && r.json.ok, `setLoadout ok ${r.json && r.json.ok ? '' : errOf(r)}`);
+  r = await api(tok.uiToken, 'state');
+  check(r.json.result.loadouts.active === firstLoadout, 'setLoadout switched the active loadout');
+  check(!(await api(tok.uiToken, 'setLoadout', { name: 'nope' })).json.ok, 'unknown loadout refused');
   r = await api(tok.uiToken, 'search', { q: 'life' });
   check(r.json && r.json.ok, 'search ok (lua-utf8)');
 

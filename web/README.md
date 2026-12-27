@@ -11,6 +11,8 @@ Every change, whether from you in the browser or from Claude via the CLI, is rec
 
 Also: Ctrl+K search across nodes, gems, items, uniques, config and stats; a node power heatmap on the tree; "if removed" impact for every item, gem and skill group; import from a PoB code, XML, a build file (PoB `.xml`, or the game's `.build`), or a pobb.in / poe.ninja link.
 
+**Loadouts:** when a build has more than one PoB loadout, the top bar shows a **Loadout** menu that switches the tree, skills, items and config together (one undo step). The main skill stays the same if the other loadout has it. CLI: `web/bin/pob setLoadout '{"name": "Default"}'`.
+
 ## Run
 
 Requirements: `luajit`, `node` 18+, system `zlib`, and the Lua 5.1 build of luautf8 (Arch: `sudo pacman -S lua51-luautf8`).

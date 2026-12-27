@@ -553,3 +553,38 @@ ctx.register("setBuildName", function(args)
 	build.buildName = name
 	return { buildName = name }, "Renamed build '" .. tostring(old) .. "' → '" .. name .. "'"
 end, { mutates = true })
+
+---------------------------------------------------------------- loadouts
+-- PoB's own loadout list and switch (src/Modules/Build.lua:628-1000). Its dropdown list also holds a heading and
+-- menu entries, all starting with "^7^7".
+local function loadoutState()
+	build:SyncLoadouts(true)
+	local control = build.controls.buildLoadouts
+	local names, active = {}, nil
+	for i, name in ipairs(control.list) do
+		if name:sub(1, 4) ~= "^7^7" then
+			names[#names + 1] = name
+			if i == control.selIndex then active = name end
+		end
+	end
+	return { names = names, active = active } -- active = nil: the active tree, skill, item and config sets don't belong together
+end
+ctx.provideState("loadouts", loadoutState)
+
+local function groupKey(group)
+	return group and (group.gemList[1] and group.gemList[1].nameSpec or group.source)
+end
+
+ctx.register("setLoadout", function(args)
+	local st = loadoutState()
+	if not isValueInArray(st.names, args.name) then error("there is no loadout with that name", 0) end
+	if args.name == st.active then return nil, false end
+	-- PoB keeps the main skill as a position in the skill list, which is another skill in another loadout.
+	local mainKey = groupKey(build.skillsTab.socketGroupList[build.mainSocketGroup])
+	build:SetActiveLoadout(build:GetLoadoutByName(args.name))
+	ctx.recalc() -- adds the skills granted by this loadout's items
+	for i, group in ipairs(build.skillsTab.socketGroupList) do
+		if mainKey and groupKey(group) == mainKey then build.mainSocketGroup = i break end
+	end
+	return { active = args.name }, "Loadout: " .. args.name
+end, { mutates = true })

@@ -195,6 +195,11 @@ function renderTopbar(s) {
   const cur = m.classes.find((c) => c.name === m.className);
   asc.replaceChildren(h('option', { value: 0, text: 'No ascendancy', selected: !m.ascendClassName || m.ascendClassId === 0 }),
     ...(cur ? cur.ascendancies : []).map((a) => h('option', { value: a.id, text: a.name, selected: a.name === m.ascendClassName })));
+  const { names = [], active } = s.loadouts || {};
+  document.getElementById('loadoutBox').hidden = names.length < 2;
+  document.getElementById('loadoutSelect').replaceChildren(
+    ...(active ? [] : [h('option', { value: '', text: 'Mixed sets', selected: true, disabled: true })]),
+    ...names.map((n) => h('option', { value: n, text: stripColors(n), selected: n === active })));
   const lvl = document.getElementById('levelInput');
   if (document.activeElement !== lvl) lvl.value = m.level;
   document.getElementById('levelAuto').checked = !!m.levelAuto;
@@ -216,6 +221,9 @@ async function actConfirmForce(cmd, args) {
 }
 document.getElementById('classSelect').addEventListener('change', (e) => actConfirmForce('setClass', { id: Number(e.target.value) }));
 document.getElementById('ascendSelect').addEventListener('change', (e) => actConfirmForce('setAscendancy', { id: Number(e.target.value) }));
+document.getElementById('loadoutSelect').addEventListener('change', async (e) => {
+  if (!await act('setLoadout', { name: e.target.value })) renderTopbar(store.state); // failed: put the dropdown back
+});
 document.getElementById('levelInput').addEventListener('change', (e) => act('setLevel', { level: Number(e.target.value) }));
 document.getElementById('levelAuto').addEventListener('change', (e) => {
   if (e.target.checked) act('setLevel', { auto: true });
