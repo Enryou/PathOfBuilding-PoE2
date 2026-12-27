@@ -321,6 +321,7 @@ end)
 -- The format has no character level, and items only as text hints, which PoB's importer ignores.
 local MAX_PLANNER_FILE = 512 * 1024 -- real files are ~16 KB
 local MAX_PLANNER_SKILLS = 200 -- each one becomes a socket group that gets calculated
+local MAX_PLANNER_GEMS = 400 -- skills and supports together; thousands would keep PoB calculating for minutes
 
 local function checkPlanner(t)
 	if type(t) ~= "table" or (type(t.passives) ~= "table" and type(t.skills) ~= "table") then
@@ -330,9 +331,13 @@ local function checkPlanner(t)
 		local set = type(p) == "table" and p.weapon_set ~= nil and (tonumber(p.weapon_set) or -1) or 0
 		if set ~= 0 and set ~= 1 and set ~= 2 then error("not a valid .build file: weapon_set must be 0, 1 or 2", 0) end
 	end
-	if type(t.skills) == "table" and #t.skills > MAX_PLANNER_SKILLS then
-		error("the .build file has too many skills (max " .. MAX_PLANNER_SKILLS .. ")", 0)
+	local skills = type(t.skills) == "table" and t.skills or {}
+	if #skills > MAX_PLANNER_SKILLS then error("the .build file has too many skills (max " .. MAX_PLANNER_SKILLS .. ")", 0) end
+	local gems = #skills
+	for _, skill in ipairs(skills) do
+		if type(skill) == "table" and type(skill.support_skills) == "table" then gems = gems + #skill.support_skills end
 	end
+	if gems > MAX_PLANNER_GEMS then error("the .build file has too many gems (max " .. MAX_PLANNER_GEMS .. ")", 0) end
 end
 
 local function plannerName(v)

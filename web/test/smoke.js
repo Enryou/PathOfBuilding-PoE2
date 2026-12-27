@@ -149,6 +149,8 @@ async function run() {
   check(r.json && r.json.ok, `.build with an attribute choice in words imports ${r.json && r.json.ok ? '' : errOf(r)}`);
   r = await api(tok.adminToken, 'eval', { code: `for _, n in pairs(build.spec.allocNodes) do if n.stringId == "${attrId}" then return n.dn end end` });
   check(r.json && r.json.result === 'Dexterity', `attribute choice kept (${r.json && r.json.result})`);
+  const manyGems = { ...plan, skills: [{ id: 'x', support_skills: Array(401).fill('y') }] };
+  check(/too many gems/.test(errOf(await api(tok.adminToken, 'importBuildPlanner', { json: JSON.stringify(manyGems) }))), '.build with too many gems refused');
   // Loadouts: copy one, switch back, and refuse an unknown name.
   r = await api(tok.adminToken, 'eval', { mutates: true, code: 'build:SyncLoadouts() local n = build.treeTab.specList[build.treeTab.activeSpec].title or "Default" build:CopyLoadout(n, "Second") return n' });
   check(r.json && r.json.ok, `loadout copied ${r.json && r.json.ok ? '' : errOf(r)}`);
